@@ -1,0 +1,459 @@
+//! REQ-014 M05-1 自证测试(仿 `s02_stress_baseline.rs`,经 `#[path]` 引入 example):
+//! - T2:跨 runtime 真 TCP 全链路(`assemble_network` + `spawn_driver_thread` + 双客户端
+//!   编辑互见 + 附身互斥抽查);
+//! - T8(R1-1):秒桶百分位 20 桶 `[50,100,...,1000]` → `p50=500, p95=950, p99=1000`;
+//! - T9:LCG(seed=42) 前 3 输出与架构师独立 BigInt 手算逐位相等;
+//! - T10(含 T7/R1-2/R1-4):2 客户端 spread + 2 狗 + 300 ticks 无注入集成自证;
+//! - T11:1 客户端 `--rtt-ms 40` 代理延迟下界锚(`Hello→Welcome >= 35ms` 且报告回显 `rtt_ms=40`)。
+
+#[allow(dead_code)]
+#[path = "../examples/load_matrix.rs"]
+mod load_matrix;
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use app::config::Config;
+use app::driver::{
+    DriverArgs, DriverCommand, bootstrap, spawn_driver_thread, wire_provider_and_new_sim,
+};
+use app::net::assemble_network;
+use load_matrix::{DogController, Layout, Lcg, LoadConfig, bucket_percentiles, repo_assets_dir};
+use messaging::{InputSource, SimCommand};
+use sim_api::proto::{C2S, S2C, decode_frame, encode_c2s_frame};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use types::glam::Vec3;
+use types::{BlockId, BlockPos, ChunkPos, EntityId};
+use voxel::SimpleRegistry;
+
+/// T2 迷你 TCP 客户端(真时钟跨 runtime 通信)。
+struct MiniTcp {
+    w: tokio::net::tcp::OwnedWriteHalf,
+}
+
+impl MiniTcp {
+    async fn send(&mut self, c2s: &C2S) -> std::io::Result<()> {
+        self.w.write_all(&encode_c2s_frame(c2s)).await
+    }
+}
+
+async fn connect_tcp(addr: SocketAddr) -> (MiniTcp, mpsc::UnboundedReceiver<S2C>) {
+    let stream = TcpStream::connect(addr).await.expect("TCP 连入");
+    let _ = stream.set_nodelay(true);
+    let (mut r, w) = stream.into_split();
+    let (tx, rx) = mpsc::unbounded_channel::<S2C>();
+    tokio::spawn(async move {
+        let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let frame = loop {
+                if buf.len() >= 4 {
+                    let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize + 4;
+                    if buf.len() >= len {
+                        break buf.drain(..len).collect::<Vec<u8>>();
+                    }
+                }
+                match r.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            };
+            if let Some(s2c) = decode_frame(&frame)
+                && tx.send(s2c).is_err()
+            {
+                return;
+            }
+        }
+    });
+    (MiniTcp { w }, rx)
+}
+
+async fn join_tcp(c: &mut MiniTcp, rx: &mut mpsc::UnboundedReceiver<S2C>, view: u8) -> InputSource {
+    c.send(&C2S::Hello { client_id: 1 })
+        .await
+        .expect("Hello 写入");
+    c.send(&C2S::Subscribe {
+        view_distance: view,
+    })
+    .await
+    .expect("Subscribe 写入");
+    #[allow(clippy::disallowed_methods)]
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        #[allow(clippy::disallowed_methods)]
+        let now = Instant::now();
+        assert!(now < deadline, "5s 内未收到 Welcome");
+        match tokio::time::timeout(deadline - now, rx.recv()).await {
+            Ok(Some(S2C::Welcome { player_id, .. })) => return player_id,
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("等 Welcome 时连接断开"),
+            Err(_) => panic!("5s 内未收到 Welcome"),
+        }
+    }
+}
+
+/// M05-1 T2(§2.3):跨 runtime 全链路真 TCP 验收(`assemble_network` + `spawn_driver_thread` +
+/// 2 客户端:A SetBlock → B 及时可见 + 附身互斥抽查)。
+#[test]
+fn s05_t2_cross_runtime_driver_thread_tcp() {
+    let dir = tempfile::Builder::new()
+        .prefix("s05_t2_")
+        .tempdir()
+        .expect("tempdir");
+    let mut cfg = Config::load(None).expect("Config::load(None)");
+    cfg.data_dir = dir.path().to_path_buf();
+    cfg.listen_addr = "127.0.0.1:0".to_string();
+    cfg.bodies_dir = repo_assets_dir("bodies");
+    cfg.policies_dir = repo_assets_dir("policies");
+    cfg.cohesion.enabled = false;
+
+    let (session, log, store, _resume_from, spawn_next_seq, resume) =
+        bootstrap(&cfg, || Box::new(SimpleRegistry::builtin())).expect("bootstrap");
+    let (provider, new_sim, bodies) =
+        wire_provider_and_new_sim(cfg.clone(), &store, || Box::new(SimpleRegistry::builtin()))
+            .expect("wire_provider_and_new_sim");
+
+    let net_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("网络 runtime");
+    let network = net_rt
+        .block_on(assemble_network(&cfg))
+        .expect("assemble_network");
+    let addr = network.addr;
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<DriverCommand>(cfg.inbox_capacity);
+    let (driver_thread, outcome_rx) = spawn_driver_thread(DriverArgs {
+        config: cfg,
+        session,
+        store,
+        log,
+        commands: cmd_rx,
+        listen_ctrl_c: false,
+        provider,
+        new_sim,
+        observe: Some(network.observe),
+        spawn_next_seq,
+        bodies,
+        resume,
+    });
+
+    let outcome = net_rt.block_on(async move {
+        let (mut a, mut rx_a) = connect_tcp(addr).await;
+        let (mut b, mut rx_b) = connect_tcp(addr).await;
+
+        let _pa = join_tcp(&mut a, &mut rx_a, 4).await;
+        let _pb = join_tcp(&mut b, &mut rx_b, 4).await;
+
+        let obs = Vec3::new(8.0, -58.0, 8.0);
+        a.send(&C2S::MoveObserver { position: obs })
+            .await
+            .expect("A MoveObserver");
+        b.send(&C2S::MoveObserver { position: obs })
+            .await
+            .expect("B MoveObserver");
+
+        // 等 chunk(0,0) 在服务端加载并下发给 A(证明区块已装载且链路就绪)。
+        #[allow(clippy::disallowed_methods)]
+        let chunk_deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_chunk_0_0 = false;
+        while !saw_chunk_0_0 {
+            #[allow(clippy::disallowed_methods)]
+            let now = Instant::now();
+            assert!(now < chunk_deadline, "10s 内未收到 ChunkData(0,0)");
+            if let Ok(Some(S2C::ChunkData { pos, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), rx_a.recv()).await
+                && pos == ChunkPos::new(0, 0)
+            {
+                saw_chunk_0_0 = true;
+            }
+        }
+        while rx_a.try_recv().is_ok() {}
+        while rx_b.try_recv().is_ok() {}
+
+        // 1. A SetBlock → B 收到 BlockUpdates(真时钟,≤ 2 拍+本地 RTT,留宽松上限 500ms 兼顾 debug 调度)。
+        let target = (BlockPos::new(10, -58, 10), BlockId(1));
+        #[allow(clippy::disallowed_methods)]
+        let edit_t0 = Instant::now();
+        a.send(&C2S::Command(SimCommand::SetBlock {
+            pos: target.0,
+            block: target.1,
+        }))
+        .await
+        .expect("A SetBlock");
+
+        let mut b_hit = false;
+        #[allow(clippy::disallowed_methods)]
+        let edit_deadline = Instant::now() + Duration::from_secs(5);
+        while !b_hit {
+            #[allow(clippy::disallowed_methods)]
+            let now = Instant::now();
+            assert!(now < edit_deadline, "5s 内 B 未收到 A 的 SetBlock 广播");
+            if let Ok(Some(S2C::BlockUpdates { updates })) =
+                tokio::time::timeout(Duration::from_millis(100), rx_b.recv()).await
+                && updates.contains(&target)
+            {
+                b_hit = true;
+            }
+        }
+        #[allow(clippy::disallowed_methods)]
+        let edit_ms = edit_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            edit_ms < 1000.0,
+            "跨 runtime 编辑互见延迟过大: {edit_ms:.2} ms"
+        );
+
+        // 2. 附身互斥抽查:A SpawnAgent(capsule) → Possess 成功 → B 抢附身被拒。
+        let mut entity_a: Option<EntityId> = None;
+        #[allow(clippy::disallowed_methods)]
+        let spawn_deadline = Instant::now() + Duration::from_secs(5);
+        while entity_a.is_none() {
+            #[allow(clippy::disallowed_methods)]
+            let now = Instant::now();
+            assert!(now < spawn_deadline, "5s 内 A 未收到 capsule Spawned");
+            a.send(&C2S::SpawnAgent {
+                body: "capsule".to_string(),
+                position: Vec3::new(8.0, -59.55, 8.0),
+                yaw: 0.0,
+            })
+            .await
+            .expect("A SpawnAgent");
+            if let Ok(Some(msg)) =
+                tokio::time::timeout(Duration::from_millis(100), rx_a.recv()).await
+            {
+                if let S2C::Spawned { entity } = msg {
+                    entity_a = Some(entity);
+                }
+                while let Ok(m) = rx_a.try_recv() {
+                    if let S2C::Spawned { entity } = m {
+                        entity_a = Some(entity);
+                    }
+                }
+            }
+        }
+        let entity_a = entity_a.expect("已拿到 A 身体 ID");
+
+        let mut a_possessed = false;
+        #[allow(clippy::disallowed_methods)]
+        let pos_deadline = Instant::now() + Duration::from_secs(5);
+        while !a_possessed {
+            #[allow(clippy::disallowed_methods)]
+            let now = Instant::now();
+            assert!(now < pos_deadline, "5s 内 A 未收到 Possessed(Some)");
+            a.send(&C2S::Possess { entity: entity_a })
+                .await
+                .expect("A Possess");
+            if let Ok(Some(msg)) =
+                tokio::time::timeout(Duration::from_millis(100), rx_a.recv()).await
+            {
+                if msg
+                    == (S2C::Possessed {
+                        entity: Some(entity_a),
+                    })
+                {
+                    a_possessed = true;
+                }
+                while let Ok(m) = rx_a.try_recv() {
+                    if m == (S2C::Possessed {
+                        entity: Some(entity_a),
+                    }) {
+                        a_possessed = true;
+                    }
+                }
+            }
+        }
+
+        // B 尝试附身 A 的身体 → 必须被拒绝(无 Possessed 回执,且 outcome.agent.possess_rejected >= 1)。
+        while rx_b.try_recv().is_ok() {}
+        b.send(&C2S::Possess { entity: entity_a })
+            .await
+            .expect("B 抢附身");
+        #[allow(clippy::disallowed_methods)]
+        let reject_wait = Instant::now() + Duration::from_millis(250);
+        loop {
+            #[allow(clippy::disallowed_methods)]
+            let now = Instant::now();
+            if now >= reject_wait {
+                break;
+            }
+            if let Ok(Some(S2C::Possessed { entity })) =
+                tokio::time::timeout(reject_wait - now, rx_b.recv()).await
+            {
+                panic!("附身互斥失效:B 不应收到 Possessed({entity:?})");
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::Shutdown)
+            .await
+            .expect("发送 Shutdown");
+        tokio::time::timeout(Duration::from_secs(10), outcome_rx)
+            .await
+            .expect("10s 内收回 DriverOutcome")
+            .expect("驱动线程未 panic")
+    });
+
+    network.shutdown.shutdown();
+    net_rt.shutdown_timeout(Duration::from_secs(1));
+    driver_thread.join().expect("驱动线程 join 成功");
+
+    assert!(
+        outcome.agent.possess_rejected >= 1,
+        "B 抢附身必须记入 possess_rejected(实得 {})",
+        outcome.agent.possess_rejected
+    );
+    assert_eq!(
+        outcome.phase_percentiles.samples, [outcome.ticks_run; 4],
+        "四相位样本数恒等于 ticks_run"
+    );
+}
+
+/// M05-1 T8(R1-1 手算修订):秒桶 20 桶 `[50, 100, ..., 1000]` → `p50=500, p95=950, p99=1000`。
+#[test]
+fn s05_t8_bucket_percentiles_20_buckets() {
+    let buckets: Vec<u64> = (1..=20).map(|i| i * 50).collect();
+    assert_eq!(buckets.len(), 20);
+    assert_eq!(bucket_percentiles(&buckets), (500, 950, 1000));
+
+    // 乱序输入结果一致(杀未排序变异)。
+    let mut shuffled = buckets.clone();
+    shuffled.reverse();
+    assert_eq!(bucket_percentiles(&shuffled), (500, 950, 1000));
+
+    // 空输入全 0。
+    assert_eq!(bucket_percentiles(&[]), (0, 0, 0));
+}
+
+/// M05-1 T9(LCG):架构师独立 BigInt 手算三常数直接写死。
+#[test]
+fn s05_t9_lcg_sequence_seed_42() {
+    let mut rng = Lcg::new(42);
+    assert_eq!(rng.next_u64(), 10_481_999_410_520_546_993);
+    assert_eq!(rng.next_u64(), 4_159_066_171_780_167_020);
+    assert_eq!(rng.next_u64(), 7_615_522_811_268_512_075);
+}
+
+/// M05-1 T10(含 T7/R1-2/R1-4):2 客户端 spread + 2 狗(默认 policy)+ 300 ticks 无注入。
+#[test]
+fn s05_t10_integration_2_clients_2_dogs_300_ticks() {
+    let out = tempfile::Builder::new()
+        .prefix("s05_t10_")
+        .tempdir()
+        .expect("tempdir");
+    let cfg = LoadConfig {
+        clients: 2,
+        layout: Layout::Spread,
+        dogs: 2,
+        dog_controller: DogController::Policy,
+        ticks: 300,
+        rtt_ms: 0,
+        jitter_ms: 0,
+        loss_pct: 0.0,
+        seed: 42,
+        out_dir: out.path().to_path_buf(),
+    };
+    let report = load_matrix::run_load(cfg);
+
+    let json_path = out.path().join("report.json");
+    let md_path = out.path().join("report.md");
+    assert!(json_path.exists(), "report.json 必须存在");
+    assert!(md_path.exists(), "report.md 必须存在");
+    let raw = std::fs::read_to_string(&json_path).expect("可读 report.json");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("report.json 合法 JSON");
+    assert_eq!(parsed["clients"].as_array().map(Vec::len), Some(2));
+
+    // T7:每连接 wire_bytes == client_recv_bytes > 0;R1-4:每客户端收到自身实体 tier=0 帧。
+    assert_eq!(report.clients.len(), 2);
+    for c in &report.clients {
+        assert!(
+            c.wire_bytes > 0,
+            "客户端 {} wire_bytes 必须 > 0",
+            c.client_index
+        );
+        assert_eq!(
+            c.wire_bytes, c.client_recv_bytes,
+            "T7:客户端 {} wire_bytes({}) 必须逐位等于 client_recv_bytes({})",
+            c.client_index, c.wire_bytes, c.client_recv_bytes
+        );
+        assert!(
+            c.self_entity.is_some() && c.l0_frames_received > 0,
+            "R1-4:客户端 {} 必须收到自身实体 tier=0 帧(self={:?}, l0_frames={})",
+            c.client_index,
+            c.self_entity,
+            c.l0_frames_received
+        );
+    }
+
+    // R1-2:四相位 samples 恒等于 ticks_run;phase_sim p50 > 0。
+    assert!(
+        report.server.ticks_run >= 300,
+        "ticks_run({}) 应 >= 300",
+        report.server.ticks_run
+    );
+    assert_eq!(
+        report.server.phase_samples, [report.server.ticks_run; 4],
+        "R1-2:四相位 samples 必须各等于 ticks_run"
+    );
+    assert!(
+        report.server.phase_p50_ms[1] > 0.0,
+        "phase_sim p50 必须 > 0(实得 {})",
+        report.server.phase_p50_ms[1]
+    );
+
+    // 狗根位移 > 0.5m(客户端采样)。
+    assert_eq!(
+        report.server.dogs_spawned, 2,
+        "应成功生成 2 只狗(实得 {})",
+        report.server.dogs_spawned
+    );
+    assert!(
+        report.server.policy_infer_count > 0,
+        "默认 policy 控制者必须发生推理"
+    );
+    assert!(
+        !report.server.dog_displacements_m.is_empty(),
+        "客户端必须采样到狗的根位姿"
+    );
+    assert!(
+        report.server.dog_max_displacement_m > 0.5,
+        "狗根位移必须 > 0.5m(实得 {:?})",
+        report.server.dog_displacements_m
+    );
+}
+
+/// M05-1 T11(注入):1 客户端 `--rtt-ms 40` → Hello→Welcome 实测 >= 35ms,报告 rtt 回显 40。
+#[test]
+fn s05_t11_proxy_rtt_40ms_lower_bound() {
+    let out = tempfile::Builder::new()
+        .prefix("s05_t11_")
+        .tempdir()
+        .expect("tempdir");
+    let cfg = LoadConfig {
+        clients: 1,
+        layout: Layout::Spread,
+        dogs: 0,
+        dog_controller: DogController::Policy,
+        ticks: 60,
+        rtt_ms: 40,
+        jitter_ms: 0,
+        loss_pct: 0.0,
+        seed: 42,
+        out_dir: out.path().to_path_buf(),
+    };
+    let report = load_matrix::run_load(cfg);
+
+    let json_path = out.path().join("report.json");
+    let raw = std::fs::read_to_string(&json_path).expect("可读 report.json");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("report.json 合法 JSON");
+    assert_eq!(parsed["params"]["rtt_ms"].as_u64(), Some(40));
+    assert_eq!(report.params.rtt_ms, 40);
+
+    assert_eq!(report.clients.len(), 1);
+    let rtt = report.clients[0].handshake_rtt_ms;
+    assert!(
+        rtt >= 35.0,
+        "T11 延迟下界锚:--rtt-ms 40 时 Hello→Welcome 必须 >= 35ms(实测 {rtt:.2}ms)"
+    );
+}

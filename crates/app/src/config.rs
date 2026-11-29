@@ -233,8 +233,8 @@ fn default_leash_m() -> f32 {
     16.0
 }
 
-/// 启动主体条数上限(§2.1)。
-pub const STARTUP_AGENTS_MAX: usize = 16;
+/// 启动主体条数上限(§2.1;REQ-014 M05-1 R1-3 放宽至 64 以支持 §10 32 狗聚堆矩阵)。
+pub const STARTUP_AGENTS_MAX: usize = 64;
 /// `leash_m` 下限 m(§2.1)。
 pub const LEASH_MIN_M: f32 = 2.0;
 /// `leash_m` 上限 m(§2.1)。
@@ -1767,23 +1767,23 @@ unload_radius = 64
         let bodies = quad_registry();
         let base = |toml: &str| Config::from_toml_str(toml).expect("布景配置应可解析");
 
-        // ① 条数 ≤ STARTUP_AGENTS_MAX:17 条拒绝、16 条通过。
-        let many: String = (0..17)
+        // ① 条数 ≤ STARTUP_AGENTS_MAX(R1-3 放宽至 64):65 条拒绝、64 条通过。
+        let many: String = (0..65)
             .map(|i| format!("[[agents]]\nbody = \"capsule\"\nposition = [{i}.0, -59.5, 64.0]\n"))
             .collect::<Vec<_>>()
             .join("\n");
-        // from_toml_str 内部即调 validate:17 条在解析期即被拒。
-        let err = Config::from_toml_str(&many).expect_err("17 条应拒绝");
+        // from_toml_str 内部即调 validate:65 条在解析期即被拒。
+        let err = Config::from_toml_str(&many).expect_err("65 条应拒绝");
         assert!(
             matches!(err, ConfigError::StartupAgent(_)),
             "错误应为 StartupAgent:{err:?}"
         );
-        assert!(format!("{err}").contains("17 条"), "错误写明条数:{err}");
-        let ok16: String = (0..16)
+        assert!(format!("{err}").contains("65 条"), "错误写明条数:{err}");
+        let ok64: String = (0..64)
             .map(|i| format!("[[agents]]\nbody = \"capsule\"\nposition = [{i}.0, -59.5, 64.0]\n"))
             .collect::<Vec<_>>()
             .join("\n");
-        base(&ok16).validate().expect("16 条应通过");
+        base(&ok64).validate().expect("64 条应通过");
 
         // ② body 在注册表里:未知身体拒绝(经 validate_startup_agents);
         // quad(在)通过。

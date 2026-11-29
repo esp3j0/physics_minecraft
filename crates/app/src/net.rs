@@ -776,6 +776,15 @@ impl WorldWriter {
     }
 }
 
+// ---- 每连接出站实发计数(REQ-014 M05-1 §4;只读度量,不改行为) ----
+
+/// 每连接出站实发计数:仅在 `write_frame` 成功写出后递增,写失败/超时不计。
+#[derive(Debug, Default)]
+pub struct ConnCounters {
+    pub wire_bytes: std::sync::atomic::AtomicU64,
+    pub frames: std::sync::atomic::AtomicU64,
+}
+
 // ---- 出站注册表(任务 03 + REQ-014 M02a-1):四级队列写缝 + P3 全局配额 + F8 上行注册 ----
 
 /// 出站与上行注册表:
@@ -789,6 +798,9 @@ pub struct OutboundHub {
     centers: std::sync::Mutex<
         std::collections::BTreeMap<InputSource, std::sync::Arc<std::sync::Mutex<ChunkStreamState>>>,
     >,
+    /// 玩家 → 该连接的出站实发计数器(REQ-014 M05-1 §4)。
+    counters:
+        std::sync::Mutex<std::collections::BTreeMap<InputSource, std::sync::Arc<ConnCounters>>>,
     /// 玩家 → 该连接的独立上行通道读端(REQ-014 F8;merger 圆转消费)。
     uplinks: std::sync::Mutex<std::collections::BTreeMap<InputSource, mpsc::Receiver<NetUp>>>,
     /// 新上行事件提醒(加速 merger 唤醒;空转兜底 1ms sleep)。
@@ -816,6 +828,7 @@ impl OutboundHub {
         Self {
             writers: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             centers: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            counters: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             uplinks: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             uplink_notify: tokio::sync::Notify::new(),
             chunk_budget: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -918,6 +931,27 @@ impl OutboundHub {
             .insert(player, state);
     }
 
+    /// 注册玩家的出站实发计数器(REQ-014 M05-1 §4)。
+    pub(crate) fn register_counters(
+        &self,
+        player: InputSource,
+        counters: std::sync::Arc<ConnCounters>,
+    ) {
+        self.counters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(player, counters);
+    }
+
+    /// 读取指定玩家的出站实发计数器句柄(REQ-014 M05-1 §4)。
+    pub fn counters(&self, player: &InputSource) -> Option<std::sync::Arc<ConnCounters>> {
+        self.counters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(player)
+            .cloned()
+    }
+
     /// 服务端同步泵中心(A03 §5 观察者跟随):玩家不在表 = 幂等无操作。
     pub fn set_stream_center(&self, player: InputSource, center: types::ChunkPos) {
         let centers = self.centers.lock().unwrap_or_else(|p| p.into_inner());
@@ -932,6 +966,10 @@ impl OutboundHub {
     /// 注销玩家出站(连接任务终止时;Drop 路径同步执行)。返回是否确有注册。
     pub(crate) fn unregister(&self, player: &InputSource) -> bool {
         self.centers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(player);
+        self.counters
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(player);
@@ -1289,6 +1327,7 @@ async fn run_connection(
 ) {
     let read_timeout = std::time::Duration::from_secs(cfg.read_timeout_secs.max(1));
     let mut outbound = Outbound::new();
+    let counters = std::sync::Arc::new(ConnCounters::default());
     let mut state = SessionState::Connected;
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -1309,7 +1348,7 @@ async fn run_connection(
         let result = tokio::select! {
             biased;
             _ = shutdown.recv() => {
-                disconnect(&mut stream, &mut outbound, &up_tx, &hub, player, DisconnectReason::Shutdown).await;
+                disconnect(&mut stream, &mut outbound, &up_tx, &hub, player, DisconnectReason::Shutdown, &counters).await;
                 return;
             }
             _ = outbound.data_ready.notified() => Ok(Ok(usize::MAX)), // 伪读:触发冲刷
@@ -1325,7 +1364,16 @@ async fn run_connection(
                     DisconnectReason::SocketClosed
                 };
                 // 对端先关/写失败时 Bye 多半发不出去:仍走断连收口(尽力而为)。
-                disconnect(&mut stream, &mut outbound, &up_tx, &hub, player, reason).await;
+                disconnect(
+                    &mut stream,
+                    &mut outbound,
+                    &up_tx,
+                    &hub,
+                    player,
+                    reason,
+                    &counters,
+                )
+                .await;
                 return;
             }
         };
@@ -1344,7 +1392,7 @@ async fn run_connection(
             buf.extend_from_slice(&chunk[..n]);
         }
         // 先冲刷四级出站(P0 → P1 → P2 → P3 受全局配额)。
-        if flush_outbound(&mut outbound, &mut stream, &hub)
+        if flush_outbound(&mut outbound, &mut stream, &hub, &counters)
             .await
             .is_err()
         {
@@ -1355,6 +1403,7 @@ async fn run_connection(
                 &hub,
                 player,
                 DisconnectReason::SocketClosed,
+                &counters,
             )
             .await;
             return;
@@ -1372,6 +1421,7 @@ async fn run_connection(
                         &hub,
                         player,
                         DisconnectReason::ProtocolViolation("帧超限"),
+                        &counters,
                     )
                     .await;
                     return;
@@ -1386,6 +1436,7 @@ async fn run_connection(
                             &hub,
                             player,
                             DisconnectReason::ProtocolViolation("解码失败"),
+                            &counters,
                         )
                         .await;
                         return;
@@ -1402,13 +1453,22 @@ async fn run_connection(
                         &hub,
                         hub.clone(),
                         &mut hub_guard,
+                        &counters,
                     )
                     .await
                     {
                         Flow::Continue => {}
                         Flow::Disconnect(reason) => {
-                            disconnect(&mut stream, &mut outbound, &up_tx, &hub, player, reason)
-                                .await;
+                            disconnect(
+                                &mut stream,
+                                &mut outbound,
+                                &up_tx,
+                                &hub,
+                                player,
+                                reason,
+                                &counters,
+                            )
+                            .await;
                             return;
                         }
                     }
@@ -1434,6 +1494,7 @@ async fn handle_frame(
     hub: &OutboundHub,
     run_hub: std::sync::Arc<OutboundHub>,
     hub_guard: &mut Option<DisconnectGuard>,
+    counters: &std::sync::Arc<ConnCounters>,
 ) -> Flow {
     // 状态机门(先于翻译:门是会话层的,翻译是纯形状映射;REQ-014 M01 F1:剥尽 Sequenced 判内层)。
     if *state == SessionState::Connected {
@@ -1484,7 +1545,10 @@ async fn handle_frame(
             if outbound.push(OutboundPriority::P0, welcome) == EnqueueResult::CriticalFull {
                 return Flow::Disconnect(DisconnectReason::CriticalOverflow);
             }
-            if flush_outbound(outbound, stream, hub).await.is_err() {
+            if flush_outbound(outbound, stream, hub, counters)
+                .await
+                .is_err()
+            {
                 return Flow::Disconnect(DisconnectReason::SocketClosed);
             }
             let stream_state = std::sync::Arc::new(std::sync::Mutex::new(ChunkStreamState::new(
@@ -1500,6 +1564,7 @@ async fn handle_frame(
             );
             hub.register(player, outbound.world_writer());
             hub.register_center(player, stream_state.clone());
+            hub.register_counters(player, counters.clone());
             let hub_arc = run_hub.clone();
             *hub_guard = Some(DisconnectGuard {
                 player,
@@ -1546,7 +1611,10 @@ async fn handle_frame(
         TranslateOutcome::Ping => match outbound.push(OutboundPriority::P0, S2C::Pong) {
             EnqueueResult::CriticalFull => Flow::Disconnect(DisconnectReason::CriticalOverflow),
             _ => {
-                if flush_outbound(outbound, stream, hub).await.is_err() {
+                if flush_outbound(outbound, stream, hub, counters)
+                    .await
+                    .is_err()
+                {
                     Flow::Disconnect(DisconnectReason::SocketClosed)
                 } else {
                     Flow::Continue
@@ -1596,6 +1664,7 @@ fn cut_frame(buf: &[u8]) -> Cut {
 }
 
 /// 断连路径收口:尽力发 Bye(Critical 满/写失败则放弃)→ 上报 Left → 半关写侧。
+#[allow(clippy::too_many_arguments)]
 async fn disconnect(
     stream: &mut TcpStream,
     outbound: &mut Outbound,
@@ -1603,6 +1672,7 @@ async fn disconnect(
     hub: &OutboundHub,
     player: InputSource,
     reason: DisconnectReason,
+    counters: &ConnCounters,
 ) {
     let left = NetUp::Left {
         player,
@@ -1614,7 +1684,7 @@ async fn disconnect(
             reason: reason.as_bye_text(),
         };
         if outbound.push(OutboundPriority::P0, bye) != EnqueueResult::CriticalFull {
-            let _ = flush_outbound(outbound, stream, hub).await;
+            let _ = flush_outbound(outbound, stream, hub, counters).await;
         }
     }
     let _ = up_tx.send(left).await;
@@ -1625,10 +1695,23 @@ async fn disconnect(
 /// 单次出站写超时(慢客户端保护,README 决策 6 的写侧补全)。
 const FLUSH_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-async fn write_frame(msg: &S2C, stream: &mut TcpStream) -> io::Result<()> {
+async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
+    msg: &S2C,
+    stream: &mut W,
+    counters: &ConnCounters,
+) -> io::Result<()> {
     let frame = sim_api::proto::encode_frame(msg);
     match tokio::time::timeout(FLUSH_WRITE_TIMEOUT, stream.write_all(&frame)).await {
-        Ok(r) => r,
+        Ok(Ok(())) => {
+            counters
+                .wire_bytes
+                .fetch_add(frame.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            counters
+                .frames
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        Ok(Err(e)) => Err(e),
         Err(_elapsed) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "出站写超时(慢客户端不读)",
@@ -1644,15 +1727,16 @@ async fn flush_outbound(
     outbound: &mut Outbound,
     stream: &mut TcpStream,
     hub: &OutboundHub,
+    counters: &ConnCounters,
 ) -> io::Result<()> {
     while let Some(msg) = outbound.pop_p0() {
-        write_frame(&msg, stream).await?;
+        write_frame(&msg, stream, counters).await?;
     }
     while let Some(msg) = outbound.pop_p1() {
-        write_frame(&msg, stream).await?;
+        write_frame(&msg, stream, counters).await?;
     }
     for msg in outbound.take_p2_batch() {
-        write_frame(&msg, stream).await?;
+        write_frame(&msg, stream, counters).await?;
     }
     let want = outbound.p3_len() as u64;
     if want > 0 {
@@ -1661,7 +1745,7 @@ async fn flush_outbound(
             let Some(msg) = outbound.pop_p3() else {
                 break;
             };
-            write_frame(&msg, stream).await?;
+            write_frame(&msg, stream, counters).await?;
         }
         if outbound.p3_len() > 0 && hub.has_chunk_budget() {
             outbound.data_ready.notify_one();
@@ -4356,5 +4440,49 @@ pub(crate) mod tests {
             "必须恰切出 3 帧且依次为 Ping / Goodbye / Ping"
         );
         assert_eq!(buf, tail, "剩余缓冲必须精确保留半帧前 3 字节(不吞不吐)");
+    }
+
+    /// REQ-014 M05-1 T6:write_frame 计数口径(整帧长含 4B 前缀;累加;写失败不计)。
+    #[tokio::test]
+    async fn m05_1_t6_write_frame_counters_duplex() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let (mut reader, mut writer) = tokio::io::duplex(4096);
+        let counters = ConnCounters::default();
+
+        let msg1 = S2C::Welcome {
+            player_id: InputSource(7),
+            tick: types::Tick(42),
+        };
+        let expected1 = encode_frame(&msg1);
+        write_frame(&msg1, &mut writer, &counters)
+            .await
+            .expect("第 1 帧写出");
+        assert_eq!(counters.wire_bytes.load(Relaxed), expected1.len() as u64);
+        assert_eq!(counters.frames.load(Relaxed), 1);
+
+        let mut got1 = vec![0u8; expected1.len()];
+        reader.read_exact(&mut got1).await.expect("读端收齐第 1 帧");
+        assert_eq!(got1, expected1);
+
+        let msg2 = S2C::Pong;
+        let expected2 = encode_frame(&msg2);
+        write_frame(&msg2, &mut writer, &counters)
+            .await
+            .expect("第 2 帧写出");
+        let total_expected = (expected1.len() + expected2.len()) as u64;
+        assert_eq!(counters.wire_bytes.load(Relaxed), total_expected);
+        assert_eq!(counters.frames.load(Relaxed), 2);
+
+        let mut got2 = vec![0u8; expected2.len()];
+        reader.read_exact(&mut got2).await.expect("读端收齐第 2 帧");
+        assert_eq!(got2, expected2);
+
+        // 写失败不计(关闭读端后写端返回 BrokenPipe)。
+        drop(reader);
+        let err = write_frame(&S2C::Pong, &mut writer, &counters).await;
+        assert!(err.is_err(), "对端已关应返回写错误");
+        assert_eq!(counters.wire_bytes.load(Relaxed), total_expected);
+        assert_eq!(counters.frames.load(Relaxed), 2);
     }
 }

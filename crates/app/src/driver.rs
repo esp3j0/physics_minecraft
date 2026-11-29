@@ -564,7 +564,7 @@ struct PlayerStream {
     last_compact: BTreeMap<types::EntityId, sim_api::proto::CompactAgentPose>,
 }
 /// 驱动结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DriverOutcome {
     /// 本次运行的 tick 数。
     pub ticks_run: u64,
@@ -591,6 +591,8 @@ pub struct DriverOutcome {
     pub controller_counters: crate::controller::ControllerCounters,
     /// 启动主体计数(B02b §2.2;退出时快照)。
     pub startup_counters: crate::startup_agents::StartupCounters,
+    /// 逐拍四相位耗时百分位与样本数(REQ-014 M05-1 §3.2 + R1-2;内部结构,非协议)。
+    pub phase_percentiles: crate::telemetry::PhasePercentiles,
 }
 
 /// 检查点格式版本(REQ-005 D8;REQ-007 任务 01 升版,B5):预发布阶段不兼容
@@ -2949,6 +2951,31 @@ fn shards_within(p: types::glam::Vec3, radius: f32) -> Vec<types::ShardId> {
     out
 }
 
+/// 在专属 OS 线程(`sim-driver`)与独立 `current_thread` tokio runtime 上运行驱动主循环
+/// (REQ-014 §7 F11 / M05-1 §2.1):使模拟与网络 IO 不再争抢同一单线程 runtime。
+///
+/// 线程内 `run(args)` panic → 线程 panic → `oneshot::Receiver` 断开(`RecvError`)→ 调用方 fail-stop。
+pub fn spawn_driver_thread(
+    args: DriverArgs,
+) -> (
+    std::thread::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<DriverOutcome>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = std::thread::Builder::new()
+        .name("sim-driver".to_string())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("驱动 runtime 构建失败(fail-stop)");
+            let outcome = rt.block_on(run(args));
+            let _ = tx.send(outcome);
+        })
+        .expect("驱动线程启动失败(fail-stop)");
+    (handle, rx)
+}
+
 /// 驱动主循环(biased:关机 > tick > 命令;决策 2/3/5)。
 /// 正常与关机路径都执行:终末 checkpoint → append → flush → recv ack →
 /// session.shutdown → store.shutdown;返回 outcome。
@@ -3035,9 +3062,10 @@ pub async fn run(args: DriverArgs) -> DriverOutcome {
             debug_delay: Duration::from_millis(config.policy_debug_delay_ms),
         },
     );
-    // startup 的服务端序号分配器(spawn_next_seq 那一套,#12 语义):与
-    // observe 编排器的分配器同一起点、同"跳过现存 ID"策略,不会重复;
-    // checkpoint 的高水位 max 把它计入(见下方 checkpoint 分支)。
+    // startup 的无网络回退服务端序号分配器(spawn_next_seq 那一套,#12 语义):
+    // observe 在场(Some)时 `startup.poll` 共用 `orchestrator.allocate_spawn_id`
+    // (单一计数器,消除拍 k-1 末 C2S 在途 spawn 与拍 k 首 startup spawn 撞号,F13);
+    // observe 不在场(None)时才走本局部计数器;checkpoint 高水位取两者 max 覆盖两分支。
     let mut startup_next_seq = spawn_next_seq;
 
     let mut ticker = tokio::time::interval(Duration::from_secs_f32(config.dt));
@@ -3048,6 +3076,8 @@ pub async fn run(args: DriverArgs) -> DriverOutcome {
 
     // 度量告警(§9.2):阈值与滑窗来自 config(5ms × 60 tick);只记录不决策。
     let mut telemetry = crate::telemetry::TickTelemetry::new(config.shard_alert_ms, 60);
+    // 逐拍四相位耗时全样本累计(REQ-014 M05-1 §3.2;只度量不决策)。
+    let mut phase_stats = crate::telemetry::PhaseStats::new();
 
     let mut ticks_run: u64 = 0;
     let mut commands_rejected: u64 = 0;
@@ -3150,15 +3180,22 @@ pub async fn run(args: DriverArgs) -> DriverOutcome {
                     &mut log,
                     &mut host,
                     &policy_meta,
+                    // F13(REQ-014 M05-1 R2):observe 在场共用 orchestrator 单一分配器,
+                    // 避免拍 k-1 末收件箱在途的 C2S spawn 与本拍 startup spawn 撞号;
+                    // 无网络(None)时保留原 startup_next_seq 局部循环逐位不动,高水位取 max 覆盖。
                     &mut |sess| {
-                        loop {
-                            let seq = startup_next_seq;
-                            startup_next_seq = seq
-                                .checked_add(1)
-                                .expect("服务端 EntityId 序号耗尽(fail-stop)");
-                            let entity = types::EntityId::from_parts(0, seq);
-                            if sess.entity_owner(entity).is_none() {
-                                return entity;
+                        if let Some((orchestrator, ..)) = observe_state.as_mut() {
+                            orchestrator.allocate_spawn_id(sess)
+                        } else {
+                            loop {
+                                let seq = startup_next_seq;
+                                startup_next_seq = seq
+                                    .checked_add(1)
+                                    .expect("服务端 EntityId 序号耗尽(fail-stop)");
+                                let entity = types::EntityId::from_parts(0, seq);
+                                if sess.entity_owner(entity).is_none() {
+                                    return entity;
+                                }
                             }
                         }
                     },
@@ -3206,9 +3243,15 @@ pub async fn run(args: DriverArgs) -> DriverOutcome {
                 // session.tick() 为阻塞调用,直接在 async loop 内执行(毫秒级、
                 // 单装配单驱动;REQ-003 网络落地时再 spawn_blocking 化,README 决策 3)。
                 // TODO(REQ-003):tick() 移入 spawn_blocking,消掉驱动的阻塞段。
+                phase_stats.record(crate::telemetry::Phase::Control, t0.elapsed());
+                #[allow(clippy::disallowed_methods)]
+                let t_sim = std::time::Instant::now();
                 let summary = session.tick();
+                phase_stats.record(crate::telemetry::Phase::Sim, t_sim.elapsed());
                 telemetry.record(t0.elapsed());
                 ticks_run += 1;
+                #[allow(clippy::disallowed_methods)]
+                let t_orch = std::time::Instant::now();
                 // ④ 主体没了就摘控制者(§2.3:每拍末;EntityId 不在主体表 =
                 // 摘)。B03a 2.1:迁移在途的主体 `is_agent` 恒 false,并入
                 // 在途集合一起判,否则四足迁移那一拍控制者会被误摘。**此处
@@ -3305,6 +3348,9 @@ pub async fn run(args: DriverArgs) -> DriverOutcome {
                     orchestrator.flush_pending_respawn_possess(&mut session, &mut log, hub);
                     orchestrator.flush_pending_intents(&mut session, &mut log);
                     orchestrator.follow_observers(&mut session, &mut log, hub);
+                    phase_stats.record(crate::telemetry::Phase::Orchestrate, t_orch.elapsed());
+                    #[allow(clippy::disallowed_methods)]
+                    let t_emit = std::time::Instant::now();
                     hub.begin_tick();
                     orchestrator.emit_lod_streams(&session, hub, session.tick_now());
                     orchestrator.emit_outputs(&session, hub, session.tick_now(), *cadence);
@@ -3317,6 +3363,7 @@ pub async fn run(args: DriverArgs) -> DriverOutcome {
                         &telemetry,
                         host.policy_perf(),
                     );
+                    phase_stats.record(crate::telemetry::Phase::Emit, t_emit.elapsed());
                     // 主体冻结/唤醒计数(B03c 第 2 节):逐拍累加自本拍
                     // TickSummary 的全分片合计,随 DriverOutcome 上报。
                     agent_counters.agent_frozen += summary.agent_frozen;
@@ -3326,6 +3373,9 @@ pub async fn run(args: DriverArgs) -> DriverOutcome {
                     agent_counters.joint_targets_clamped += summary.agent_joint_targets_clamped;
                     // 主体遥测并入累计(§6:退出时随 DriverOutcome 上报)。
                     agent_counters = agent_counters + orchestrator.agent_counters_delta();
+                } else {
+                    phase_stats.record(crate::telemetry::Phase::Orchestrate, t_orch.elapsed());
+                    phase_stats.record(crate::telemetry::Phase::Emit, Duration::ZERO);
                 }
 
                 // checkpoint 节奏:整间隔倍数拍到期(fire-and-forget,决策 5)。
@@ -3490,6 +3540,7 @@ pub async fn run(args: DriverArgs) -> DriverOutcome {
         agent: agent_counters,
         controller_counters: host.counters,
         startup_counters: startup.counters,
+        phase_percentiles: phase_stats.percentiles(),
     }
 }
 
@@ -7249,8 +7300,39 @@ mod tests {
     /// 测试清单 2 `entity_states_incremental_then_full`:拍 1 出生实体 →
     /// 首个输出点全量(removed 空);实体移动 → 增量只含变化;全量周期到 →
     /// 整表(removed 空)。周期 = observe 3 拍 / full 9 拍。
+    ///
+    /// REQ-014 M05-1 §6 加固:改按谓词等帧(上限 200 帧),跳过全负载下时钟自动推进
+    /// 错位产出的前置空全量心跳等无关帧,保持对错误内容永不匹配的变异杀伤力。
     #[tokio::test(start_paused = true)]
     async fn entity_states_incremental_then_full() {
+        async fn recv_entity_states_matching(
+            c: &mut MiniClient,
+            max_frames: usize,
+            what: &str,
+            pred: impl Fn(types::Tick, &[(EntityId, EntityState)], &[EntityId], bool) -> bool,
+        ) -> (
+            types::Tick,
+            Vec<(EntityId, EntityState)>,
+            Vec<EntityId>,
+            bool,
+        ) {
+            for _ in 0..max_frames {
+                let frame =
+                    tokio::time::timeout(std::time::Duration::from_millis(20), c.recv()).await;
+                if let Ok(Ok(S2C::EntityStates {
+                    tick,
+                    states,
+                    removed,
+                    full,
+                })) = frame
+                    && pred(tick, &states, &removed, full)
+                {
+                    return (tick, states, removed, full);
+                }
+            }
+            panic!("{max_frames} 帧内未收到满足谓词的 EntityStates({what})");
+        }
+
         let (args, tx, _hub, addr, _checkpoints) = observe_harness(observe_config()).await;
         let driver = tokio::spawn(run(args));
 
@@ -7266,8 +7348,12 @@ mod tests {
         inject_send(&tx, shard, spawn_cmd(entity)).await;
         advance_ticks(3).await; // 越过首个增量周期(3 拍)
 
-        // 首个输出点:该玩家首包 → 全量整表(removed 空)。
-        let first = recv_entity_states(&mut c).await;
+        // 首全量:谓词匹配含 entity。
+        let first =
+            recv_entity_states_matching(&mut c, 200, "首全量含 entity", |_, states, _, _| {
+                states.iter().any(|(id, _)| *id == entity)
+            })
+            .await;
         assert_eq!(
             first.1.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             vec![entity],
@@ -7275,37 +7361,55 @@ mod tests {
         );
         assert!(first.2.is_empty(), "全量 removed 恒空");
 
-        // 移动实体(TeleportEntity)→ 下一增量只含变化。
+        // 移动实体(TeleportEntity)→ 下一增量只含变化且位置≈(2.5, 3, 2.5)。
+        let target_pos = Vec3::new(2.5, 3.0, 2.5);
         inject_send(
             &tx,
             shard,
             messaging::SimCommand::TeleportEntity {
                 entity,
                 state: EntityState {
-                    translation: Vec3::new(2.5, 3.0, 2.5),
+                    translation: target_pos,
                     ..EntityState::default()
                 },
             },
         )
         .await;
         advance_ticks(4).await; // 下一增量周期
-        let (tick, states, removed) = recv_entity_states(&mut c).await;
+        let (inc_tick, states, removed, _) = recv_entity_states_matching(
+            &mut c,
+            200,
+            "增量含 entity 且位置≈(2.5,3,2.5)",
+            |_, states, _, _| {
+                states
+                    .iter()
+                    .any(|(id, s)| *id == entity && (s.translation - target_pos).length() < 0.05)
+            },
+        )
+        .await;
         assert_eq!(
             states.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             vec![entity],
             "增量 = 变化实体"
         );
         assert!(
-            (states[0].1.translation - Vec3::new(2.5, 3.0, 2.5)).length() < 0.05,
+            (states[0].1.translation - target_pos).length() < 0.05,
             "增量携带最新状态(物理步进容差),实为 {:?}",
             states[0].1.translation
         );
         assert!(removed.is_empty(), "无消失实体");
-        let _ = tick;
 
         // 全量周期到(累计 ≥9 拍)→ 整表且 removed 空。
         advance_ticks(4).await;
-        let (_t, states_full, removed_full) = recv_entity_states(&mut c).await;
+        let (_t, states_full, removed_full, _) = recv_entity_states_matching(
+            &mut c,
+            200,
+            "末全量含 entity",
+            |tick, states, _, full| {
+                tick > inc_tick && full && states.iter().any(|(id, _)| *id == entity)
+            },
+        )
+        .await;
         assert_eq!(
             states_full.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             vec![entity],
@@ -10775,5 +10879,213 @@ mod tests {
 
         tx.send(DriverCommand::Shutdown).await.expect("驱动关机");
         driver.await.expect("驱动不 panic");
+    }
+
+    /// REQ-014 M05-1 T1:驱动专属线程(`spawn_driver_thread`)最小无网络闭环。
+    /// commands 发送端 drop → 通道关闭即关机 → oneshot 收 DriverOutcome,join 成功。
+    #[test]
+    fn m05_1_t1_spawn_driver_thread_minimal() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let config = Config {
+            data_dir: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let (session, log, store, _resume_from, spawn_next_seq, resume) =
+            bootstrap(&config, || Box::new(SimpleRegistry::builtin())).expect("bootstrap 装配");
+        let (provider, new_sim, bodies) = wire_provider_and_new_sim(config.clone(), &store, || {
+            Box::new(SimpleRegistry::builtin())
+        })
+        .expect("wire_provider_and_new_sim");
+        let (tx, rx) = tokio::sync::mpsc::channel::<DriverCommand>(config.inbox_capacity);
+        drop(tx); // 发送端关闭 = 关机信号
+
+        let (join_handle, outcome_rx) = spawn_driver_thread(DriverArgs {
+            config,
+            session,
+            store,
+            log,
+            commands: rx,
+            listen_ctrl_c: false,
+            provider,
+            new_sim,
+            observe: None,
+            spawn_next_seq,
+            bodies,
+            resume,
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("caller runtime");
+        let outcome = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), outcome_rx).await })
+            .expect("10s 内收回 DriverOutcome(未挂死)")
+            .expect("驱动线程不得 panic 或提前丢弃 oneshot");
+        assert_eq!(
+            outcome.phase_percentiles.samples, [outcome.ticks_run; 4],
+            "observe=None 时四相位样本数亦恒等于 ticks_run"
+        );
+        join_handle.join().expect("驱动线程 join 成功");
+    }
+
+    /// REQ-014 M05-1 R2 / F13 回归单测 T12:
+    /// observe Some + `Config.agents` 1 只启动狗 + 客户端 `C2S::SpawnAgent` 同拍窗口竞争
+    /// server namespace `EntityId(0, 0)`。
+    /// 修复前双分配器(`startup_next_seq` 与 `ObserveOrchestrator::next_spawn_seq`)必同拍
+    /// 分配 `EntityId { bits: 0 }` 触发内核 `主体重复 spawn(fail-stop)` panic;
+    /// 修复后共用分配器,两实体获得不同 EntityId 且驱动存活跑满 N 拍。
+    #[tokio::test(start_paused = true)]
+    async fn m05_1_t12_startup_and_net_spawn_share_allocator() {
+        let mut config = Config {
+            worker_count: 2,
+            checkpoint_interval_ticks: 6000,
+            bodies_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/bodies"),
+            agents: vec![crate::config::StartupAgentConfig {
+                body: "quad".to_string(),
+                position: [8.0, -59.55, 8.0],
+                yaw_deg: 0.0,
+                controller: crate::config::StartupController::QuadStand,
+                leash_m: 16.0,
+                policy: None,
+                intent: [0.0; 3],
+            }],
+            ..Config::default()
+        };
+        config.cohesion.enabled = false;
+
+        let store = storage::worker::StoreWorker::new(
+            Box::new(MemChunkStore::new()),
+            Box::new(MemCheckpointStore::new()),
+        );
+        let (provider, mut new_sim, bodies) =
+            wire_provider_and_new_sim(config.clone(), &store, || {
+                Box::new(SimpleRegistry::builtin())
+            })
+            .expect("wire_provider_and_new_sim");
+
+        // 预注册空分片 (0,0)(不预装 chunk):
+        // - 拍 1:startup.poll 放区域票,session.tick 激活 chunk (0,0) 装载请求,orchestrate
+        //   调用 apply_chunk_load 装载 chunk (0,0)(连同碰撞体);紧接着同拍末 consume_net_up
+        //   收到客户端 SpawnAgent → is_chunk_loaded 已为 true → ObserveOrchestrator 分配
+        //   EntityId(0,0) 入收件箱(尚未 tick,entity_owner 仍为 None);
+        // - 拍 2 首:startup.poll 见 chunk (0,0) 与碰撞体皆就绪 → 修复前局部 startup_next_seq
+        //   同为 0 且 entity_owner(0) 仍为 None → 也分配 EntityId(0,0) 入同拍收件箱 →
+        //   拍 2 session.tick 必触发 `主体重复 spawn(fail-stop):EntityId { bits: 0 }`!
+        let mut session = sim_api::session::Session::new(config.session_config());
+        let (max_r, max_c) = config.area_ticket_caps();
+        session.set_area_ticket_caps(max_r, max_c);
+        let s0 = shard_id(0, 0);
+        session.register(new_sim(s0));
+
+        let (up_tx, up_rx) = tokio::sync::mpsc::channel::<NetUp>(64);
+        let hub = std::sync::Arc::new(OutboundHub::new());
+        let player = messaging::InputSource(1);
+        let mut outbound = crate::net::Outbound::new();
+        hub.register(player, outbound.world_writer());
+
+        up_tx.send(NetUp::Joined { player }).await.expect("Joined");
+        up_tx
+            .send(NetUp::Subscribed {
+                player,
+                view_distance: 4,
+            })
+            .await
+            .expect("Subscribed");
+        up_tx
+            .send(NetUp::DriverCommand {
+                player,
+                cmd: DriverCommand::MoveObserver {
+                    position: Vec3::new(8.0, -58.0, 8.0),
+                },
+            })
+            .await
+            .expect("MoveObserver");
+        up_tx
+            .send(NetUp::DriverCommand {
+                player,
+                cmd: DriverCommand::SpawnAgent {
+                    body: "capsule".to_string(),
+                    position: Vec3::new(10.0, -59.55, 10.0),
+                    yaw: 0.0,
+                },
+            })
+            .await
+            .expect("SpawnAgent");
+
+        let cadence = ObserveCadence {
+            interval_ticks: 1,
+            full_interval_ticks: 5,
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel::<DriverCommand>(64);
+        let driver = tokio::spawn(run(DriverArgs {
+            config,
+            session,
+            store,
+            log: sim_api::log::CommandLog::new(),
+            commands: rx,
+            listen_ctrl_c: false,
+            provider,
+            new_sim,
+            observe: Some(ObserveLink {
+                up: up_rx,
+                hub: hub.clone(),
+                cadence,
+            }),
+            spawn_next_seq: 0,
+            bodies,
+            resume: None,
+        }));
+
+        // 逐拍推进并在收到 Spawned 前每拍投递一次 SpawnAgent,确保恰好命中
+        // chunk (0,0) 刚被 orchestrate 装载完成的那一拍末 consume_net_up。
+        let mut net_spawned: Option<EntityId> = None;
+        let mut seen_agents: std::collections::BTreeSet<EntityId> =
+            std::collections::BTreeSet::new();
+        for _ in 0..20 {
+            if net_spawned.is_none() {
+                let _ = up_tx
+                    .send(NetUp::DriverCommand {
+                        player,
+                        cmd: DriverCommand::SpawnAgent {
+                            body: "capsule".to_string(),
+                            position: Vec3::new(10.0, -59.55, 10.0),
+                            yaw: 0.0,
+                        },
+                    })
+                    .await;
+            }
+            advance_ticks(1).await;
+            while let Some(msg) = outbound.try_pop() {
+                match msg {
+                    S2C::Spawned { entity } => net_spawned = Some(entity),
+                    S2C::AgentStates { states, .. } => {
+                        for (id, _, _) in states {
+                            seen_agents.insert(id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        tx.send(DriverCommand::Shutdown).await.expect("驱动仍存活");
+        let outcome = driver.await.expect("驱动不 panic(无重复 EntityId 崩溃)");
+        assert!(outcome.ticks_run >= 12, "应跑满至少 12 拍");
+        assert_eq!(outcome.startup_counters.spawned, 1, "启动狗应成功生成 1 只");
+        let net_id = net_spawned.expect("网络客户端必须收到 capsule Spawned 回执");
+        assert!(
+            seen_agents.len() >= 2,
+            "世界应同时存在网络胶囊与启动四足两只主体,实得 {seen_agents:?}"
+        );
+        assert!(
+            seen_agents.contains(&net_id),
+            "可见主体集合须含网络胶囊 {net_id:?}"
+        );
+        assert!(
+            seen_agents.iter().any(|&id| id != net_id),
+            "启动狗 EntityId 必须不同于网络胶囊 {net_id:?}"
+        );
     }
 }

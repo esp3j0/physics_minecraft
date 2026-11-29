@@ -83,6 +83,84 @@ impl TickTelemetry {
     }
 }
 
+/// 驱动单拍四相位(REQ-014 M05-1 §3.1;只度量不决策,下标 0..=3)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Control,
+    Sim,
+    Orchestrate,
+    Emit,
+}
+
+impl Phase {
+    /// 四相位固定下标(`Control=0, Sim=1, Orchestrate=2, Emit=3`)。
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Control => 0,
+            Self::Sim => 1,
+            Self::Orchestrate => 2,
+            Self::Emit => 3,
+        }
+    }
+}
+
+/// 四相位整段百分位汇总(ms;REQ-014 M05-1 §3.1 + R1-2)。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PhasePercentiles {
+    pub p50_ms: [f32; 4],
+    pub p95_ms: [f32; 4],
+    pub p99_ms: [f32; 4],
+    pub samples: [u64; 4],
+}
+
+/// 逐拍四相位耗时全样本累计器(零时钟,不淘汰;REQ-014 M05-1 §3.1)。
+#[derive(Debug, Clone, Default)]
+pub struct PhaseStats {
+    buckets: [Vec<f32>; 4],
+}
+
+impl PhaseStats {
+    /// 构造空的四相位统计器。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 记录指定相位的一拍耗时(纯逻辑,不碰时钟)。
+    pub fn record(&mut self, phase: Phase, elapsed: std::time::Duration) {
+        let ms = elapsed.as_secs_f32() * 1000.0;
+        self.buckets[phase.index()].push(ms);
+    }
+
+    /// 指定相位已记录样本数。
+    pub fn samples(&self, phase: Phase) -> usize {
+        self.buckets[phase.index()].len()
+    }
+
+    /// 计算各相位 P50/P95/P99(ms) 与样本数;空相位全 0.0。
+    ///
+    /// 口径同 [`TickTelemetry::p95_ms`]:升序(`f32::total_cmp`),1-based 秩 `ceil(q × n)`。
+    pub fn percentiles(&self) -> PhasePercentiles {
+        let mut out = PhasePercentiles::default();
+        for (i, bucket) in self.buckets.iter().enumerate() {
+            out.samples[i] = bucket.len() as u64;
+            if bucket.is_empty() {
+                continue;
+            }
+            let mut sorted = bucket.clone();
+            sorted.sort_by(f32::total_cmp);
+            let n = sorted.len();
+            let pick = |q: f64| {
+                let rank = (q * n as f64).ceil() as usize;
+                sorted[rank - 1]
+            };
+            out.p50_ms[i] = pick(0.50);
+            out.p95_ms[i] = pick(0.95);
+            out.p99_ms[i] = pick(0.99);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +250,59 @@ mod tests {
         assert_eq!(t.samples(), 60, "容量封顶,70 灌入只留 60");
         assert_ms(t.p95_ms(), 100.0);
         assert!(t.alert(), "最新 10 拍 100ms 把 P95 顶到 100 > 5");
+    }
+
+    /// M05-1 T3:Sim 相位喂 1..=100ms → p50=50.0、p95=95.0、p99=99.0;其余相位 0.0。
+    #[test]
+    fn phase_stats_t3_sim_1_to_100() {
+        let mut stats = PhaseStats::new();
+        for i in 1..=100 {
+            stats.record(Phase::Sim, ms(i));
+        }
+        assert_eq!(stats.samples(Phase::Control), 0);
+        assert_eq!(stats.samples(Phase::Sim), 100);
+        assert_eq!(stats.samples(Phase::Orchestrate), 0);
+        assert_eq!(stats.samples(Phase::Emit), 0);
+
+        let p = stats.percentiles();
+        assert_eq!(p.samples, [0, 100, 0, 0]);
+        assert_ms(p.p50_ms[Phase::Sim.index()], 50.0);
+        assert_ms(p.p95_ms[Phase::Sim.index()], 95.0);
+        assert_ms(p.p99_ms[Phase::Sim.index()], 99.0);
+        for other in [Phase::Control, Phase::Orchestrate, Phase::Emit] {
+            let idx = other.index();
+            assert_eq!(p.p50_ms[idx], 0.0);
+            assert_eq!(p.p95_ms[idx], 0.0);
+            assert_eq!(p.p99_ms[idx], 0.0);
+        }
+    }
+
+    /// M05-1 T4:Control 喂 [10,1,1,1,1,1,1,1,1,1] → p50=1.0、p95=10.0、p99=10.0。
+    #[test]
+    fn phase_stats_t4_control_outlier() {
+        let mut stats = PhaseStats::new();
+        for v in [10, 1, 1, 1, 1, 1, 1, 1, 1, 1] {
+            stats.record(Phase::Control, ms(v));
+        }
+        assert_eq!(stats.samples(Phase::Control), 10);
+        let p = stats.percentiles();
+        assert_eq!(p.samples, [10, 0, 0, 0]);
+        assert_ms(p.p50_ms[Phase::Control.index()], 1.0);
+        assert_ms(p.p95_ms[Phase::Control.index()], 10.0);
+        assert_ms(p.p99_ms[Phase::Control.index()], 10.0);
+    }
+
+    /// M05-1 T5:空 PhaseStats → 全 0.0;samples 各 0。
+    #[test]
+    fn phase_stats_t5_empty_is_zero() {
+        let stats = PhaseStats::new();
+        for phase in [Phase::Control, Phase::Sim, Phase::Orchestrate, Phase::Emit] {
+            assert_eq!(stats.samples(phase), 0);
+        }
+        let p = stats.percentiles();
+        assert_eq!(p.p50_ms, [0.0; 4]);
+        assert_eq!(p.p95_ms, [0.0; 4]);
+        assert_eq!(p.p99_ms, [0.0; 4]);
+        assert_eq!(p.samples, [0; 4]);
     }
 }

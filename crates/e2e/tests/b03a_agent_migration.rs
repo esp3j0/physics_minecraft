@@ -192,8 +192,9 @@ struct RootSample {
     up_y: f32,
 }
 
-/// 四足 AgentStates 采样:逐帧推拍,收集 (tick, 根 pos、up·y) 与"不在场"
-/// 拍。返回(首见 EntityId, 连杆数, 逐拍根记录, EntityId 变更次数,
+/// 四足 AgentStates 采样:按服务器帧拍号区间 `[t0, t0 + want_ticks)` 采样
+/// (`t0` = 首个主体帧拍号,收到 `tick >= t0 + want_ticks` 即停;REQ-014 M05-1 §6 加固)。
+/// 返回(首见 EntityId, 连杆数, 逐拍根记录, EntityId 变更次数,
 /// 每拍连杆态:(在场拍, 缺席拍, 非 13 连杆拍))。
 async fn sample_quad_root_watch(
     rx: &mut mpsc::UnboundedReceiver<S2C>,
@@ -217,33 +218,43 @@ async fn sample_quad_root_watch(
     let mut absent_ticks = 0u32;
     let mut bad_link_ticks = 0u32;
     let mut max_links = 0usize;
-    let mut ticks_pushed = 0u32;
     // 验收 R1(§3):三个里程碑拍号——首次出现在 AgentStates、根 x 首次
     // ≥ 128、根 x 首次 ≥ 130。
     let mut first_seen_tick: Option<u64> = None;
     let mut cross128_tick: Option<u64> = None;
     let mut cross130_tick: Option<u64> = None;
+    let mut reached_end = false;
     loop {
         deadline.check();
         frames += 1;
         if frames >= FRAME_BUDGET * 4 {
             panic!(
                 "等 AgentStates 超预算:{} 帧内主体帧不足 \
-                 ({}/{want_ticks})(在等:四足出现在 AgentStates 下行)",
+                 (区间长度 {want_ticks}, 已采 {}, first_seen={first_seen_tick:?})\
+                 (在等:四足出现在 AgentStates 下行)",
                 FRAME_BUDGET * 4,
-                want_ticks
+                samples.len()
             );
         }
         advance_ticks(1).await;
-        ticks_pushed += 1;
-        if ticks_pushed >= want_ticks {
-            break;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
         }
-        let mut this_frame: Vec<(Tick, EntityId, usize, Option<RootSample>)> = Vec::new();
+        real_yield().await;
         for _ in 0..4 {
-            real_yield().await;
-            match next_frame(rx).await {
-                Some(S2C::AgentStates { tick, states, .. }) => {
+            tokio::task::yield_now().await;
+        }
+
+        let mut this_frame: Vec<(Tick, EntityId, usize, Option<RootSample>)> = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                S2C::AgentStates { tick, states, .. } => {
+                    if let Some(t0) = first_seen_tick
+                        && tick.0 >= t0 + u64::from(want_ticks)
+                    {
+                        reached_end = true;
+                        continue;
+                    }
                     for (id, _, links) in states {
                         let root = links.first();
                         this_frame.push((
@@ -258,50 +269,60 @@ async fn sample_quad_root_watch(
                         ));
                     }
                 }
-                Some(_) => {}
-                None => break,
-            }
-        }
-        if this_frame.is_empty() {
-            continue;
-        }
-        // 每个采样拍:恰一只主体;EntityId 不变;连杆态记账。
-        let mut seen_ids: Vec<EntityId> = Vec::new();
-        for (tick, id, nlinks_frame, root) in &this_frame {
-            if let Some(first) = entity {
-                if id != &first && !seen_ids.contains(id) {
-                    seen_ids.push(*id);
-                }
-            } else {
-                entity = Some(*id);
-                nlinks = *nlinks_frame;
-            }
-            max_links = max_links.max(*nlinks_frame);
-            if first_seen_tick.is_none() {
-                first_seen_tick = Some(tick.0);
-            }
-            match root {
-                Some(r) if samples.last().map(|s| s.tick.0) != Some(tick.0) => {
-                    samples.push(*r);
-                    present_ticks += 1;
-                    if cross128_tick.is_none() && r.pos.x >= 128.0 {
-                        cross128_tick = Some(tick.0);
-                    }
-                    if cross130_tick.is_none() && r.pos.x >= 130.0 {
-                        cross130_tick = Some(tick.0);
+                S2C::EntityStates { tick, .. } => {
+                    if let Some(t0) = first_seen_tick
+                        && tick.0 >= t0 + u64::from(want_ticks)
+                    {
+                        reached_end = true;
                     }
                 }
-                Some(_) => {}
-                None => {
-                    // 该拍主体不在(迁移在途):只统计,不产采样。
-                    absent_ticks += 1;
-                }
-            }
-            if root.is_some() && *nlinks_frame != 13 {
-                bad_link_ticks += 1;
+                _ => {}
             }
         }
-        id_changes += seen_ids.len();
+        if !this_frame.is_empty() {
+            // 每个采样拍:恰一只主体;EntityId 不变;连杆态记账。
+            let mut seen_ids: Vec<EntityId> = Vec::new();
+            for (tick, id, nlinks_frame, root) in &this_frame {
+                let t0 = *first_seen_tick.get_or_insert(tick.0);
+                if tick.0 >= t0 + u64::from(want_ticks) {
+                    reached_end = true;
+                    break;
+                }
+                if let Some(first) = entity {
+                    if id != &first && !seen_ids.contains(id) {
+                        seen_ids.push(*id);
+                    }
+                } else {
+                    entity = Some(*id);
+                    nlinks = *nlinks_frame;
+                }
+                max_links = max_links.max(*nlinks_frame);
+                match root {
+                    Some(r) if samples.last().map(|s| s.tick.0) != Some(tick.0) => {
+                        samples.push(*r);
+                        present_ticks += 1;
+                        if cross128_tick.is_none() && r.pos.x >= 128.0 {
+                            cross128_tick = Some(tick.0);
+                        }
+                        if cross130_tick.is_none() && r.pos.x >= 130.0 {
+                            cross130_tick = Some(tick.0);
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        // 该拍主体不在(迁移在途):只统计,不产采样。
+                        absent_ticks += 1;
+                    }
+                }
+                if root.is_some() && *nlinks_frame != 13 {
+                    bad_link_ticks += 1;
+                }
+            }
+            id_changes += seen_ids.len();
+        }
+        if reached_end {
+            break;
+        }
         if samples.len() > 400 {
             let a = samples[samples.len() - 200];
             let b = samples[samples.len() - 1];

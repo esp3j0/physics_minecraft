@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use app::config::Config;
-use app::driver::{DriverArgs, DriverCommand, bootstrap, run};
+use app::driver::{DriverArgs, DriverCommand, bootstrap, spawn_driver_thread};
 use voxel::SimpleRegistry;
 
 fn main() {
@@ -27,13 +27,13 @@ fn main() {
         })
         .expect("装配失败(fail-stop;MARGIN 不足等类型化错误)");
 
-    // tokio runtime(网络装配与驱动同 runtime;REQ-003 决议 2 并发模型)。
+    // 网络专属单线程 tokio runtime;模拟驱动跑在专属 OS 线程(REQ-014 §7 F11)。
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("tokio runtime 构建失败");
 
-    // 驱动:起 mpsc 通道 + spawn run + 等待完成(生产开 ctrl_c;命令发送端
+    // 驱动:起 mpsc 通道 + spawn_driver_thread + 等待完成(生产开 ctrl_c;命令发送端
     // 随 main 存续——外部命令缝本轮无写方,通道关闭 = 关机,故不能 drop)。
     let (tx, rx) = tokio::sync::mpsc::channel::<DriverCommand>(config.inbox_capacity);
     std::mem::forget(tx);
@@ -46,26 +46,28 @@ fn main() {
         .unwrap_or_else(|e| panic!("网络监听失败(fail-stop):{e}"));
     println!("监听 {}", network.addr);
 
-    let outcome = runtime.block_on(async move {
-        let handle = tokio::spawn(run(DriverArgs {
-            config,
-            session,
-            store,
-            log,
-            commands: rx,
-            listen_ctrl_c: true,
-            provider,
-            new_sim,
-            observe: Some(network.observe),
-            spawn_next_seq,
-            bodies,
-            resume,
-        }));
-        handle.await.expect("驱动任务 panic(fail-stop)")
+    let (driver_thread, outcome_rx) = spawn_driver_thread(DriverArgs {
+        config,
+        session,
+        store,
+        log,
+        commands: rx,
+        listen_ctrl_c: true,
+        provider,
+        new_sim,
+        observe: Some(network.observe),
+        spawn_next_seq,
+        bodies,
+        resume,
     });
-    // 驱动已退(ctrl_c/通道关闭):广播网络关机(accept 停止 + 存量连接收口)。
+    // block_on(outcome_rx) 期间持续 poll 网络 runtime(accept/连接任务保持存活)。
+    let outcome = runtime
+        .block_on(outcome_rx)
+        .expect("驱动线程 panic(fail-stop)");
+    // 驱动已退(ctrl_c/通道关闭):广播网络关机(accept 停止 + 存量连接收口)并 join 驱动线程。
     network.shutdown.shutdown();
     runtime.shutdown_timeout(Duration::from_secs(1));
+    driver_thread.join().expect("驱动线程 join 失败");
 
     // 一行摘要:续跑起点 + tick / 检查点 / 反压 / 告警 / 世界生长计数。
     match resume_from {
