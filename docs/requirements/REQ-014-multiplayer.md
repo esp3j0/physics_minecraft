@@ -271,8 +271,23 @@ entity_states_incremental_then_full 全量帧收到空表),单跑/全套/复跑�
   M02a 短路、M05 配额与拆线程。
 - F11 **单线程 runtime**(app/main.rs:31)与 sim/IO 争核 → 网络独立 runtime
   或驱动专属线程;M05(压测前置,否则测到的是互锁噪音)。
+  **已落地**(M05-1 `c04ecbb`):`driver::spawn_driver_thread` 起专属 OS 线程
+  `sim-driver` + 独立 `current_thread` runtime 跑 `run(args)`,oneshot 回传
+  DriverOutcome(线程 panic → RecvError fail-stop);main.rs 网络 runtime
+  `block_on(outcome_rx)` 期间持续 poll accept/连接任务,关机后 join。
+  T1 无网络最小闭环 + T2 跨 runtime 真 TCP 全链路锚;E9 回退同 runtime
+  行为等价存活(结构缺口如实记录,隔离收益由 M05-2 压测曲线证明)。
 - F12 **redb 单 FIFO 读写互堵**(storage/worker.rs:158–213;checkpoint fsync
   堵并发 Get)→ MVCC 并发读池留 M05 实测尾延迟后决定。
+- F13 **EntityId 双分配器同拍撞号(P0,整服 fail-stop)**:M05-1 门禁 5 负载
+  冒烟实测暴露——`ObserveOrchestrator::allocate_spawn_id`(next_spawn_seq)与
+  `startup.poll` 局部 alloc_id(startup_next_seq)各自从 spawn_next_seq 起步、
+  只跳过 session 现存 ID,对同拍收件箱在途 SpawnAgent 互不知情;拍 k-1 末
+  C2S spawn 与拍 k 首 startup spawn 同分配 `EntityId(0,0)` →
+  physics-sim/agent.rs:505 `主体重复 spawn` panic。
+  **已修复**(M05-1 R2 方案 A,`c04ecbb`):observe 在场(Some)时 startup.poll
+  共用 orchestrator 单一分配器;None 回退局部循环逐位不动;checkpoint 高水位
+  本就取两者 max,无需随动。T12 确定性回归(修复前 0.01s 必撞,E15 击杀验证)。
 - 每连接 ClientSession 独立结构(§3),未来 shard/网关拆分整体搬移。
 
 ## 8 判据(草案;标 ★ 者 M05 实测后修订)
@@ -351,8 +366,18 @@ entity_states_incremental_then_full 全量帧收到空表),单跑/全套/复跑�
     验收:23/26 变异击杀,D16/D22/D26 存活(main.rs 交互接线无无头锚,
     M05 冒烟+目视兜底);R1/R2 共 7 处任务书锚错误裁决(含 R1-C 修 M04b-1
     yaw 符号);落地注记见 §6。ACM7 目视/ACM3 跨档幽灵留 M05。
-- **M05 隔离与实测校准**:F11 拆线程 + F10 chunk 配额;分散 10/16 与聚堆
-  10/16+32 狗两套压测;§10 矩阵;修订 §5/§8 标 ★ 判据;决定 M05b。
+- **M05 隔离与实测校准**(拆两期,仿 M02a/M04b 先例):
+  - **M05-1 隔离与测量基建(已验收 `c04ecbb`)**:F11 驱动专属线程 +
+    四相位耗时分解(PhaseStats,P50/P95/P99 含 samples)+ 每连接实发字节/帧
+    计数(ConnCounters)+ e2e load_matrix 负载工具(spread/cluster、启动狗、
+    自附身 L0、保序 RTT/抖动/RTO 近似代理)+ F13 双分配器 P0 修复(R2)+
+    STARTUP_AGENTS_MAX 16→64(R1)+ b03a/entity_states 两测试 flaky 加固。
+    验收:12/15 变异击杀,E4/E9/E12 预期存活如实记录(相位接线/线程隔离/
+    加固回退无确定性锚);全量 ×3 连跑 1933/0/117;R1 四处任务书冲突裁决
+    (T8 手算错误认账/狗走 Config.agents/L0 自附身/samples+Eq),R2 授权
+    F13 方案 A。协议零改动、零新依赖。
+  - **M05-2 实测与校准(待放行)**:F10 chunk 配额;分散 10/16 与聚堆
+    10/16+32 狗两套压测;§10 矩阵;修订 §5/§8 标 ★ 判据;决定 M05b。
 - **M05b(条件)**:ChunkDataCompressed(S2C=18,lz4 已在 lock)+ PolicyWorker
   扩池/批量;仅 M05 实测证明需要才立。
 - **M06(可选)预测+校正**:仅限单连杆 capsule 身体或根位移近似
