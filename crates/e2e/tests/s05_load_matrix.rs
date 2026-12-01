@@ -10,23 +10,32 @@
 #[path = "../examples/load_matrix.rs"]
 mod load_matrix;
 
+#[allow(dead_code)]
+#[path = "../examples/chunk_lz4_probe.rs"]
+mod chunk_lz4_probe;
+
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use app::config::Config;
+use app::config::{Config, StartupController};
 use app::driver::{
     DriverArgs, DriverCommand, bootstrap, spawn_driver_thread, wire_provider_and_new_sim,
 };
 use app::net::assemble_network;
-use load_matrix::{DogController, Layout, Lcg, LoadConfig, bucket_percentiles, repo_assets_dir};
+use load_matrix::{
+    AGENT_SPAWN_Y, DogController, DogMotion, Layout, Lcg, LoadConfig, TypeStat, accumulate_type,
+    bucket_percentiles, build_dog_configs, classify_frame, l0_latency_ms, latency_percentiles,
+    repo_assets_dir,
+};
 use messaging::{InputSource, SimCommand};
-use sim_api::proto::{C2S, S2C, decode_frame, encode_c2s_frame};
+use sim_api::proto::{C2S, DebugCounters, S2C, decode_frame, encode_c2s_frame};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use types::glam::Vec3;
-use types::{BlockId, BlockPos, ChunkPos, EntityId};
-use voxel::SimpleRegistry;
+use types::glam::{Quat, Vec3};
+use types::{BlockId, BlockPos, ChunkPos, EntityId, EntityState, Tick};
+use voxel::{Chunk, SimpleRegistry};
 
 /// T2 迷你 TCP 客户端(真时钟跨 runtime 通信)。
 struct MiniTcp {
@@ -347,6 +356,7 @@ fn s05_t10_integration_2_clients_2_dogs_300_ticks() {
         layout: Layout::Spread,
         dogs: 2,
         dog_controller: DogController::Policy,
+        dog_motion: DogMotion::All,
         ticks: 300,
         rtt_ms: 0,
         jitter_ms: 0,
@@ -435,6 +445,7 @@ fn s05_t11_proxy_rtt_40ms_lower_bound() {
         layout: Layout::Spread,
         dogs: 0,
         dog_controller: DogController::Policy,
+        dog_motion: DogMotion::All,
         ticks: 60,
         rtt_ms: 40,
         jitter_ms: 0,
@@ -455,5 +466,386 @@ fn s05_t11_proxy_rtt_40ms_lower_bound() {
     assert!(
         rtt >= 35.0,
         "T11 延迟下界锚:--rtt-ms 40 时 Hello→Welcome 必须 >= 35ms(实测 {rtt:.2}ms)"
+    );
+}
+
+/// M05-2a T13:覆盖 S2C 全部 17 个非 Compact 变体 + Compact 4 分支(共 21 例)。
+#[test]
+fn s05_t13_classify_frame_all_variants() {
+    let eid = EntityId::from_parts(0, 1);
+    let zero_state = EntityState {
+        translation: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+        linvel: Vec3::ZERO,
+        angvel: Vec3::ZERO,
+    };
+    let cases: Vec<(S2C, &'static str)> = vec![
+        (
+            S2C::Welcome {
+                player_id: InputSource(1),
+                tick: Tick(0),
+            },
+            "welcome",
+        ),
+        (
+            S2C::ChunkData {
+                pos: ChunkPos::new(0, 0),
+                chunk: Chunk::air(),
+            },
+            "chunk_data",
+        ),
+        (
+            S2C::ChunkUnload {
+                pos: ChunkPos::new(0, 0),
+            },
+            "chunk_unload",
+        ),
+        (
+            S2C::EntityStates {
+                tick: Tick(0),
+                states: vec![],
+                removed: vec![],
+                full: false,
+            },
+            "entity_states",
+        ),
+        (S2C::BlockUpdates { updates: vec![] }, "block_updates"),
+        (S2C::Pong, "pong"),
+        (
+            S2C::Bye {
+                reason: String::new(),
+            },
+            "bye",
+        ),
+        (S2C::Spawned { entity: eid }, "spawned"),
+        (S2C::EntityShapes { shapes: vec![] }, "entity_shapes"),
+        (
+            S2C::DebugStats {
+                tick: Tick(0),
+                counters: DebugCounters::default(),
+                recent: vec![],
+            },
+            "debug_stats",
+        ),
+        (
+            S2C::AgentStates {
+                tick: Tick(0),
+                states: vec![],
+                removed: vec![],
+                full: false,
+            },
+            "agent_states",
+        ),
+        (S2C::Possessed { entity: None }, "possessed"),
+        (
+            S2C::InputAck {
+                seq: 0,
+                tick: Tick(0),
+            },
+            "input_ack",
+        ),
+        (
+            S2C::Correction {
+                entity: eid,
+                state: zero_state,
+                tick: Tick(0),
+            },
+            "correction",
+        ),
+        (
+            S2C::PerfStats {
+                tick: Tick(0),
+                sim_p95_ms: 0.0,
+                sim_samples: 0,
+                policy_infer_count: 0,
+                policy_total_us: 0,
+                policy_max_us: 0,
+            },
+            "perf_stats",
+        ),
+        (S2C::AgentMeta { entries: vec![] }, "meta"),
+        (
+            S2C::AgentStatesLite {
+                tick: Tick(0),
+                origin_chunk: [0u8; 8],
+                states: vec![],
+                removed: vec![],
+                full: true,
+            },
+            "lite",
+        ),
+        (
+            S2C::AgentStatesCompact {
+                tick: Tick(0),
+                tier: 0,
+                states: vec![],
+                removed: vec![],
+                full: false,
+            },
+            "compact_l0",
+        ),
+        (
+            S2C::AgentStatesCompact {
+                tick: Tick(0),
+                tier: 1,
+                states: vec![],
+                removed: vec![],
+                full: true,
+            },
+            "compact_l1_full",
+        ),
+        (
+            S2C::AgentStatesCompact {
+                tick: Tick(0),
+                tier: 1,
+                states: vec![],
+                removed: vec![],
+                full: false,
+            },
+            "compact_l1_incr",
+        ),
+        (
+            S2C::AgentStatesCompact {
+                tick: Tick(0),
+                tier: 2,
+                states: vec![],
+                removed: vec![],
+                full: false,
+            },
+            "compact_other",
+        ),
+    ];
+    assert_eq!(cases.len(), 21);
+    for (msg, expected) in &cases {
+        assert_eq!(classify_frame(msg), *expected);
+    }
+}
+
+/// M05-2a T14:逐型累加器帧数、满帧字节与稀疏秒桶扩容。
+#[test]
+fn s05_t14_accumulate_type() {
+    let mut stats: BTreeMap<&'static str, TypeStat> = BTreeMap::new();
+    accumulate_type(&mut stats, "lite", 0, 100);
+    accumulate_type(&mut stats, "lite", 0, 50);
+    accumulate_type(&mut stats, "compact_l1_incr", 1, 200);
+
+    assert_eq!(stats.len(), 2);
+    assert_eq!(
+        stats["lite"],
+        TypeStat {
+            frames: 2,
+            bytes: 150,
+            sec_buckets: vec![150],
+        }
+    );
+    assert_eq!(
+        stats["compact_l1_incr"],
+        TypeStat {
+            frames: 1,
+            bytes: 200,
+            sec_buckets: vec![0, 200],
+        }
+    );
+}
+
+/// M05-2a T15:时延百分位(升序/乱序/单样本/空样本)。
+#[test]
+fn s05_t15_latency_percentiles() {
+    assert_eq!(
+        latency_percentiles(&[10.0, 20.0, 30.0, 40.0]),
+        [20.0, 40.0, 40.0]
+    );
+    assert_eq!(
+        latency_percentiles(&[40.0, 10.0, 30.0, 20.0]),
+        [20.0, 40.0, 40.0]
+    );
+    assert_eq!(latency_percentiles(&[7.5]), [7.5, 7.5, 7.5]);
+    assert_eq!(latency_percentiles(&[]), [0.0, 0.0, 0.0]);
+}
+
+/// M05-2a T16:L0 端到端时延公式与 saturating_sub 边界。
+#[test]
+fn s05_t16_l0_latency_ms() {
+    let a = l0_latency_ms(1000.0, 100, 1500.0, 112);
+    assert!((a - 300.0).abs() < 1e-9, "实得 {a}, 期望 300.0");
+
+    let b = l0_latency_ms(1000.0, 100, 1500.0, 100);
+    assert!((b - 500.0).abs() < 1e-9, "实得 {b}, 期望 500.0");
+
+    let c = l0_latency_ms(1000.0, 100, 1500.0, 99);
+    assert!((c - 500.0).abs() < 1e-9, "实得 {c}, 期望 500.0");
+}
+
+/// M05-2a T17:狗运动变体(Half/Still/All × Policy/Trot)与位置不变性。
+#[test]
+fn s05_t17_build_dog_configs_motion() {
+    let half_policy = build_dog_configs(6, DogController::Policy, DogMotion::Half);
+    let half_intents: Vec<[f32; 3]> = half_policy.iter().map(|c| c.intent).collect();
+    assert_eq!(
+        half_intents,
+        vec![
+            [0.5, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ]
+    );
+
+    let still_policy = build_dog_configs(6, DogController::Policy, DogMotion::Still);
+    assert!(still_policy.iter().all(|c| c.intent == [0.0, 0.0, 0.0]));
+
+    let all_policy = build_dog_configs(6, DogController::Policy, DogMotion::All);
+    assert!(all_policy.iter().all(|c| c.intent == [0.5, 0.0, 0.0]));
+
+    let half_trot = build_dog_configs(6, DogController::Trot, DogMotion::Half);
+    assert!(half_trot.iter().all(|c| c.intent == [0.0, 0.0, 0.0]));
+    assert!(
+        half_trot
+            .iter()
+            .all(|c| c.controller == StartupController::QuadTrot)
+    );
+
+    let expected_pos5 = [23.0, AGENT_SPAWN_Y, 8.0];
+    for variant in [&half_policy, &still_policy, &all_policy, &half_trot] {
+        assert_eq!(variant[5].position, expected_pos5);
+        for (a, b) in variant.iter().zip(&half_policy) {
+            assert_eq!(a.position, b.position);
+        }
+    }
+}
+
+/// M05-2a T18:chunk lz4 探针字节手算(98_316 / 98_312)、压缩率、roundtrip 与确定性。
+#[test]
+fn s05_t18_chunk_lz4_probe_metrics() {
+    let r1 = chunk_lz4_probe::probe_metrics(42, 0.3);
+    assert_eq!(r1.seed, 42);
+    assert_eq!(r1.density, 0.3);
+    assert_eq!(r1.burst_chunks, 289);
+
+    assert_eq!(r1.superflat.raw_frame_bytes, 98_316);
+    assert_eq!(r1.superflat.raw_payload_bytes, 98_312);
+    assert!(
+        r1.superflat.lz4_bytes < 10_000,
+        "superflat lz4_bytes={} 应 < 10_000",
+        r1.superflat.lz4_bytes
+    );
+    assert!(r1.superflat.roundtrip_ok);
+
+    assert_eq!(r1.scatter.raw_frame_bytes, 98_316);
+    assert_eq!(r1.scatter.raw_payload_bytes, 98_312);
+    assert!(
+        r1.scatter.lz4_bytes < r1.scatter.raw_payload_bytes,
+        "scatter lz4_bytes={} 应 < raw_payload_bytes={}",
+        r1.scatter.lz4_bytes,
+        r1.scatter.raw_payload_bytes
+    );
+    assert!(r1.scatter.roundtrip_ok);
+
+    let r2 = chunk_lz4_probe::probe_metrics(42, 0.3);
+    assert_eq!(r1.seed, r2.seed);
+    assert_eq!(r1.density, r2.density);
+    assert_eq!(r1.burst_chunks, r2.burst_chunks);
+    assert_eq!(r1.superflat.raw_frame_bytes, r2.superflat.raw_frame_bytes);
+    assert_eq!(
+        r1.superflat.raw_payload_bytes,
+        r2.superflat.raw_payload_bytes
+    );
+    assert_eq!(r1.superflat.lz4_bytes, r2.superflat.lz4_bytes);
+    assert_eq!(r1.superflat.ratio, r2.superflat.ratio);
+    assert_eq!(r1.superflat.roundtrip_ok, r2.superflat.roundtrip_ok);
+    assert_eq!(r1.scatter.raw_frame_bytes, r2.scatter.raw_frame_bytes);
+    assert_eq!(r1.scatter.raw_payload_bytes, r2.scatter.raw_payload_bytes);
+    assert_eq!(r1.scatter.lz4_bytes, r2.scatter.lz4_bytes);
+    assert_eq!(r1.scatter.ratio, r2.scatter.ratio);
+    assert_eq!(r1.scatter.roundtrip_ok, r2.scatter.roundtrip_ok);
+}
+
+/// M05-2a T19:集成不变量(逐型字节守恒、L0 帧/时延对齐、无重生锚、插值采样非零、report.json 新字段、狗位移)。
+#[test]
+fn s05_t19_integration_metrics_invariants() {
+    let out = tempfile::Builder::new()
+        .prefix("s05_t19_")
+        .tempdir()
+        .expect("tempdir");
+    let cfg = LoadConfig {
+        clients: 2,
+        layout: Layout::Spread,
+        dogs: 4,
+        dog_controller: DogController::Policy,
+        dog_motion: DogMotion::All,
+        ticks: 250,
+        rtt_ms: 0,
+        jitter_ms: 0,
+        loss_pct: 0.0,
+        seed: 42,
+        out_dir: out.path().to_path_buf(),
+    };
+    let report = load_matrix::run_load(cfg);
+
+    let json_path = out.path().join("report.json");
+    let raw = std::fs::read_to_string(&json_path).expect("可读 report.json");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("report.json 合法 JSON");
+    let json_clients = parsed["clients"].as_array().expect("clients 数组");
+    assert_eq!(json_clients.len(), 2);
+
+    assert_eq!(report.clients.len(), 2);
+    for (c, jc) in report.clients.iter().zip(json_clients.iter()) {
+        let type_bytes_sum: u64 = c.type_stats.values().map(|s| s.bytes).sum();
+        assert_eq!(
+            type_bytes_sum, c.wire_bytes,
+            "客户端 {} Σ type_stats.bytes({}) 必须等于 wire_bytes({})",
+            c.client_index, type_bytes_sum, c.wire_bytes
+        );
+        assert!(
+            c.l0_frames_received > 0,
+            "客户端 {} l0_frames_received 必须 > 0",
+            c.client_index
+        );
+        assert_eq!(
+            c.type_stats.get("compact_l0").map(|s| s.frames),
+            Some(c.l0_frames_received),
+            "客户端 {} type_stats[compact_l0].frames 必须等于 l0_frames_received",
+            c.client_index
+        );
+        assert_eq!(
+            c.l0_latency_samples, c.l0_frames_received,
+            "客户端 {} l0_latency_samples 必须等于 l0_frames_received",
+            c.client_index
+        );
+        assert_eq!(
+            c.type_stats.get("spawned").map(|s| s.frames),
+            Some(1),
+            "R2-A:客户端 {} 不应发生压垮重生(spawned.frames 必须 == 1)",
+            c.client_index
+        );
+        assert_eq!(
+            c.type_stats.get("chunk_unload").map_or(0, |s| s.frames),
+            0,
+            "R2-A:静态观察者客户端 {} 不应发生区块卸载(chunk_unload.frames 必须 == 0)",
+            c.client_index
+        );
+        assert!(
+            c.interp.total > 0,
+            "客户端 {} interp.total 必须 > 0",
+            c.client_index
+        );
+        assert!(jc.get("type_stats").is_some(), "report.json 缺 type_stats");
+        assert!(
+            jc.get("l0_latency_p95_ms").is_some(),
+            "report.json 缺 l0_latency_p95_ms"
+        );
+        assert!(jc.get("interp").is_some(), "report.json 缺 interp");
+        assert!(
+            jc.get("underrun_rate").is_some(),
+            "report.json 缺 underrun_rate"
+        );
+    }
+
+    assert!(
+        report.server.dog_max_displacement_m > 0.5,
+        "狗根位移必须 > 0.5m(实得 {:?})",
+        report.server.dog_displacements_m
     );
 }

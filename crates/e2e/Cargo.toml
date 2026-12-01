@@ -32,6 +32,8 @@ bincode = { version = "2", features = ["serde"] }
 # S02 压力基线(总架构师放行评论授权增补):report.json 序列化。
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
+# REQ-014 M05-2a §6 授权增补:chunk lz4 探针(复锁 app 已直接依赖的 lz4_flex 0.11.6,零新包)。
+lz4_flex = "0.11"
 
 [lints]
 workspace = true

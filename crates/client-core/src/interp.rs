@@ -5,7 +5,9 @@
 //! 限速 slew 渲染时钟以及单机/附身旁路解析纯函数。
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
 use types::{EntityId, EntityState};
 
 use crate::entities::{AgentView, SolidView};
@@ -78,10 +80,43 @@ impl Interpolatable for SolidView {
     }
 }
 
+/// 插值缓冲采样统计计数(REQ-014 M05-2a / R1-A:纯只读观测,零行为变化)。
+///
+/// 采用 `AtomicU64`(`Send + Sync`),兼容 Bevy `Resource` 约束;手动实现 `Clone`
+/// 以维持 [`InterpBuffer`] 的 `#[derive(Debug, Clone)]`。
+#[derive(Debug, Default)]
+pub struct InterpStats {
+    total: AtomicU64,
+    underrun: AtomicU64,
+    clamped: AtomicU64,
+    past_frozen: AtomicU64,
+}
+
+impl Clone for InterpStats {
+    fn clone(&self) -> Self {
+        Self {
+            total: AtomicU64::new(self.total.load(Ordering::Relaxed)),
+            underrun: AtomicU64::new(self.underrun.load(Ordering::Relaxed)),
+            clamped: AtomicU64::new(self.clamped.load(Ordering::Relaxed)),
+            past_frozen: AtomicU64::new(self.past_frozen.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// [`InterpStats`] 的不可变快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterpStatsSnapshot {
+    pub total: u64,
+    pub underrun: u64,
+    pub clamped: u64,
+    pub past_frozen: u64,
+}
+
 /// 按实体分轨的快照插值缓冲(轨内按服务器 tick 严格升序,最多保留 [`MAX_SNAPS`] 帧)。
 #[derive(Debug, Clone)]
 pub struct InterpBuffer<V: Interpolatable> {
     tracks: BTreeMap<EntityId, VecDeque<(u64, V)>>,
+    stats: InterpStats,
 }
 
 impl<V: Interpolatable> Default for InterpBuffer<V> {
@@ -95,6 +130,7 @@ impl<V: Interpolatable> InterpBuffer<V> {
     pub fn new() -> Self {
         Self {
             tracks: BTreeMap::new(),
+            stats: InterpStats::default(),
         }
     }
 
@@ -136,17 +172,36 @@ impl<V: Interpolatable> InterpBuffer<V> {
         let track = self.tracks.get(&id)?;
         let front = track.front()?;
         if render_tick <= front.0 as f64 {
+            self.stats.past_frozen.fetch_add(1, Ordering::Relaxed);
+            self.stats.total.fetch_add(1, Ordering::Relaxed);
             return Some(front.1.clone());
         }
         for ((t0, v0), (t1, v1)) in track.iter().zip(track.iter().skip(1)) {
             if *t0 as f64 <= render_tick && render_tick <= *t1 as f64 {
+                self.stats.total.fetch_add(1, Ordering::Relaxed);
                 let alpha = ((render_tick - *t0 as f64) / (*t1 - *t0) as f64) as f32;
                 return Some(V::interpolate(v0, v1, alpha));
             }
         }
         let back = track.back()?;
-        let dt = (render_tick - back.0 as f64).min(EXTRAP_CLAMP_TICKS);
+        let raw_dt = render_tick - back.0 as f64;
+        self.stats.underrun.fetch_add(1, Ordering::Relaxed);
+        if raw_dt > EXTRAP_CLAMP_TICKS {
+            self.stats.clamped.fetch_add(1, Ordering::Relaxed);
+        }
+        self.stats.total.fetch_add(1, Ordering::Relaxed);
+        let dt = raw_dt.min(EXTRAP_CLAMP_TICKS);
         Some(back.1.extrapolate(dt as f32))
+    }
+
+    /// 读取采样统计快照(纯只读观测)。
+    pub fn stats(&self) -> InterpStatsSnapshot {
+        InterpStatsSnapshot {
+            total: self.stats.total.load(Ordering::Relaxed),
+            underrun: self.stats.underrun.load(Ordering::Relaxed),
+            clamped: self.stats.clamped.load(Ordering::Relaxed),
+            past_frozen: self.stats.past_frozen.load(Ordering::Relaxed),
+        }
     }
 
     /// 返回指定实体当前缓存的快照数(测试/观测用)。
@@ -766,5 +821,95 @@ default_angle = 0.0
 
         sync_agent_interp(&mut buf, &mut clock, &mirror, 21, &[], &[id2], false);
         assert_eq!(buf.track_len(id2), 0, "removed 必须移除 id2 轨道");
+    }
+
+    /// REQ-014 M05-2a T1:`InterpBuffer::sample` 分支统计计数(含 strict `>` 3.0 边界与 Send+Sync 锚)。
+    #[test]
+    fn m05_2a_t1_stats_branches() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<InterpBuffer<AgentView>>();
+
+        let mut buf = InterpBuffer::new();
+        let id = eid(10);
+        let missing = eid(999);
+        let v = single_agent(
+            Vec3::new(1.0, 2.0, 3.0),
+            Quat::IDENTITY,
+            Vec3::new(6.0, 0.0, 0.0),
+        );
+        buf.push(10, id, v.clone());
+        buf.push(16, id, v);
+
+        // 1. 不存在实体 → None,不计数。
+        assert!(buf.sample(missing, 13.0).is_none());
+        assert_eq!(
+            buf.stats(),
+            InterpStatsSnapshot {
+                total: 0,
+                underrun: 0,
+                clamped: 0,
+                past_frozen: 0,
+            }
+        );
+
+        // 2. render_tick=8.0 <= 10.0 → past_frozen+1, total+1。
+        assert!(buf.sample(id, 8.0).is_some());
+        assert_eq!(
+            buf.stats(),
+            InterpStatsSnapshot {
+                total: 1,
+                underrun: 0,
+                clamped: 0,
+                past_frozen: 1,
+            }
+        );
+
+        // 3. render_tick=13.0 命中 [10, 16] → total+1。
+        assert!(buf.sample(id, 13.0).is_some());
+        assert_eq!(
+            buf.stats(),
+            InterpStatsSnapshot {
+                total: 2,
+                underrun: 0,
+                clamped: 0,
+                past_frozen: 1,
+            }
+        );
+
+        // 4. render_tick=18.0 (raw_dt=2.0 <= 3.0) → underrun+1, clamped=0, total+1。
+        assert!(buf.sample(id, 18.0).is_some());
+        assert_eq!(
+            buf.stats(),
+            InterpStatsSnapshot {
+                total: 3,
+                underrun: 1,
+                clamped: 0,
+                past_frozen: 1,
+            }
+        );
+
+        // 5. render_tick=19.0 (raw_dt=3.0 边界,严格大于不触发 clamped) → underrun+1, clamped=0, total+1。
+        assert!(buf.sample(id, 19.0).is_some());
+        assert_eq!(
+            buf.stats(),
+            InterpStatsSnapshot {
+                total: 4,
+                underrun: 2,
+                clamped: 0,
+                past_frozen: 1,
+            }
+        );
+
+        // 6. render_tick=25.0 (raw_dt=9.0 > 3.0) → underrun+1, clamped+1, total+1。
+        assert!(buf.sample(id, 25.0).is_some());
+        assert_eq!(
+            buf.stats(),
+            InterpStatsSnapshot {
+                total: 5,
+                underrun: 3,
+                clamped: 1,
+                past_frozen: 1,
+            }
+        );
     }
 }

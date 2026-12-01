@@ -15,6 +15,10 @@ use app::driver::{
     DriverArgs, DriverCommand, bootstrap, spawn_driver_thread, wire_provider_and_new_sim,
 };
 use app::net::{ConnCounters, OutboundHub, assemble_network};
+use client_core::entities::{AgentView, EntityMirror};
+use client_core::interp::{
+    DEFAULT_BUFFER_TICKS, InterpBuffer, InterpStatsSnapshot, RenderClock, sync_agent_interp,
+};
 use messaging::InputSource;
 use serde::{Deserialize, Serialize};
 use sim_api::proto::{C2S, FRAME_MAX, S2C, decode_frame, encode_c2s_frame};
@@ -30,8 +34,12 @@ use voxel::SimpleRegistry;
 const GROUND_TOP_Y: f32 = types::WORLD_Y_MIN as f32 + 4.0;
 /// 观察者高度(地表 + 2m = -58.0)。
 const OBSERVER_Y: f32 = GROUND_TOP_Y + 2.0;
-/// 主体出生高度(地表 + 0.45m = -59.55,R1-3/R1-4/R1-5)。
-const AGENT_SPAWN_Y: f32 = GROUND_TOP_Y + 0.45;
+/// 主体出生高度(地表 + 0.45m = -59.55,R1-3/R1-4/R1-5;供四足狗使用)。
+pub const AGENT_SPAWN_Y: f32 = GROUND_TOP_Y + 0.45;
+/// 玩家胶囊出生高度(地表 + 0.95m = -59.05,胶囊半高 0.9m + 0.05m 余量,落定 -59.10;R2-A)。
+const CAPSULE_SPAWN_Y: f32 = GROUND_TOP_Y + 0.95;
+/// 无法解码帧的兜底分类名(R1-B:仅累加器用,不在 S2C 映射表)。
+pub const UNDECODABLE_CLASS: &str = "undecodable";
 /// Cluster 布局中心 xz。
 const CLUSTER_CENTER_X: f32 = 8.0;
 const CLUSTER_CENTER_Z: f32 = 8.0;
@@ -85,6 +93,92 @@ pub fn bucket_percentiles(buckets: &[u64]) -> (u64, u64, u64) {
     (pick(0.50), pick(0.95), pick(0.99))
 }
 
+/// 按 S2C 帧型分类(REQ-014 M05-2a §4.1)。
+pub fn classify_frame(s2c: &S2C) -> &'static str {
+    match s2c {
+        S2C::Welcome { .. } => "welcome",
+        S2C::ChunkData { .. } => "chunk_data",
+        S2C::ChunkUnload { .. } => "chunk_unload",
+        S2C::EntityStates { .. } => "entity_states",
+        S2C::BlockUpdates { .. } => "block_updates",
+        S2C::Pong => "pong",
+        S2C::Bye { .. } => "bye",
+        S2C::Spawned { .. } => "spawned",
+        S2C::EntityShapes { .. } => "entity_shapes",
+        S2C::DebugStats { .. } => "debug_stats",
+        S2C::AgentStates { .. } => "agent_states",
+        S2C::Possessed { .. } => "possessed",
+        S2C::InputAck { .. } => "input_ack",
+        S2C::Correction { .. } => "correction",
+        S2C::PerfStats { .. } => "perf_stats",
+        S2C::AgentMeta { .. } => "meta",
+        S2C::AgentStatesLite { .. } => "lite",
+        S2C::AgentStatesCompact { tier, full, .. } => match (*tier, *full) {
+            (0, _) => "compact_l0",
+            (1, true) => "compact_l1_full",
+            (1, false) => "compact_l1_incr",
+            _ => "compact_other",
+        },
+    }
+}
+
+/// 单帧型累计统计(帧数、满帧字节数、逐秒字节桶)。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeStat {
+    pub frames: u64,
+    pub bytes: u64,
+    pub sec_buckets: Vec<u64>,
+}
+
+/// 逐帧型累加器:递增帧数、字节数并将满帧长度计入第 `sec` 秒桶(§4.2)。
+pub fn accumulate_type(
+    stats: &mut BTreeMap<&'static str, TypeStat>,
+    class: &'static str,
+    sec: usize,
+    frame_len: u64,
+) {
+    let entry = stats.entry(class).or_default();
+    entry.frames += 1;
+    entry.bytes += frame_len;
+    if entry.sec_buckets.len() <= sec {
+        entry.sec_buckets.resize(sec + 1, 0);
+    }
+    entry.sec_buckets[sec] += frame_len;
+}
+
+/// 停机收尾帧累加(R1-B:`sent_goodbye` 后只计帧数与满帧字节数,不写入秒桶)。
+fn accumulate_type_totals_only(
+    stats: &mut BTreeMap<&'static str, TypeStat>,
+    class: &'static str,
+    frame_len: u64,
+) {
+    let entry = stats.entry(class).or_default();
+    entry.frames += 1;
+    entry.bytes += frame_len;
+}
+
+/// L0 端到端时延(ms;可为负,不钳零;§4.3)。
+pub fn l0_latency_ms(welcome_wall_ms: f64, welcome_tick: u64, recv_wall_ms: f64, tick: u64) -> f64 {
+    recv_wall_ms - (welcome_wall_ms + (tick.saturating_sub(welcome_tick) as f64) * (1000.0 / 60.0))
+}
+
+/// 时延样本 `[p50, p95, p99]`(`total_cmp` 升序 + `ceil(p * n) - 1` 秩;空返回 `[0.0; 3]`;§4.3)。
+pub fn latency_percentiles(samples: &[f64]) -> [f64; 3] {
+    if samples.is_empty() {
+        return [0.0; 3];
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    let pick = |p: f64| {
+        let idx = ((p * n as f64).ceil() as usize)
+            .saturating_sub(1)
+            .min(n - 1);
+        sorted[idx]
+    };
+    [pick(0.50), pick(0.95), pick(0.99)]
+}
+
 /// 单向代理延迟抽样(ms):基础 `rtt_ms / 2.0` + 均匀抖动 `±jitter_ms / 2.0` +
 /// 概率 `loss_pct / 100.0` 追加 `+200.0ms`(TCP RTO 近似);结果下限 0.0。
 pub fn sample_one_way_delay_ms(rng: &mut Lcg, rtt_ms: u64, jitter_ms: u64, loss_pct: f64) -> f64 {
@@ -134,6 +228,24 @@ impl DogController {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DogMotion {
+    All,
+    Half,
+    Still,
+}
+
+impl DogMotion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Half => "half",
+            Self::Still => "still",
+        }
+    }
+}
+
 /// 负载工具运行参数(CLI 解析产物)。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadConfig {
@@ -141,6 +253,7 @@ pub struct LoadConfig {
     pub layout: Layout,
     pub dogs: usize,
     pub dog_controller: DogController,
+    pub dog_motion: DogMotion,
     pub ticks: u64,
     pub rtt_ms: u64,
     pub jitter_ms: u64,
@@ -156,6 +269,7 @@ impl Default for LoadConfig {
             layout: Layout::Spread,
             dogs: 0,
             dog_controller: DogController::Policy,
+            dog_motion: DogMotion::All,
             ticks: 1200,
             rtt_ms: 0,
             jitter_ms: 0,
@@ -195,22 +309,39 @@ pub fn client_observer_pos(layout: Layout, index: usize, total: usize) -> Vec3 {
     }
 }
 
-/// 构造 `D` 只启动狗的 `StartupAgentConfig`(R1-3)。
-pub fn build_dog_configs(dogs: usize, controller: DogController) -> Vec<StartupAgentConfig> {
+/// 构造 `D` 只启动狗的 `StartupAgentConfig`(R1-3 / M05-2a §4.4 运动变体)。
+pub fn build_dog_configs(
+    dogs: usize,
+    controller: DogController,
+    motion: DogMotion,
+) -> Vec<StartupAgentConfig> {
     (0..dogs)
         .map(|i| {
             let x = CLUSTER_CENTER_X + 3.0 * ((i % 8) as f32);
             let z = CLUSTER_CENTER_Z + 3.0 * ((i / 8) as f32);
             match controller {
-                DogController::Policy => StartupAgentConfig {
-                    body: "quad".to_string(),
-                    position: [x, AGENT_SPAWN_Y, z],
-                    yaw_deg: 0.0,
-                    controller: StartupController::Policy,
-                    leash_m: 32.0,
-                    policy: Some("quad_gpu1".to_string()),
-                    intent: [0.5, 0.0, 0.0],
-                },
+                DogController::Policy => {
+                    let intent = match motion {
+                        DogMotion::All => [0.5, 0.0, 0.0],
+                        DogMotion::Still => [0.0; 3],
+                        DogMotion::Half => {
+                            if i.is_multiple_of(2) {
+                                [0.5, 0.0, 0.0]
+                            } else {
+                                [0.0; 3]
+                            }
+                        }
+                    };
+                    StartupAgentConfig {
+                        body: "quad".to_string(),
+                        position: [x, AGENT_SPAWN_Y, z],
+                        yaw_deg: 0.0,
+                        controller: StartupController::Policy,
+                        leash_m: 32.0,
+                        policy: Some("quad_gpu1".to_string()),
+                        intent,
+                    }
+                }
                 DogController::Trot => StartupAgentConfig {
                     body: "quad".to_string(),
                     position: [x, AGENT_SPAWN_Y, z],
@@ -259,6 +390,17 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LoadConfig,
                     "trot" => DogController::Trot,
                     other => {
                         return Err(format!("--dog-controller 须为 policy|trot,得到 {other:?}"));
+                    }
+                };
+            }
+            "--dog-motion" => {
+                let v = next_val("--dog-motion")?;
+                cfg.dog_motion = match v.as_str() {
+                    "all" => DogMotion::All,
+                    "half" => DogMotion::Half,
+                    "still" => DogMotion::Still,
+                    other => {
+                        return Err(format!("--dog-motion 须为 all|half|still,得到 {other:?}"));
                     }
                 };
             }
@@ -319,6 +461,15 @@ fn validate_load_config(cfg: &LoadConfig) -> Result<(), String> {
 
 // ===================================================================== 报告结构
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeStatReport {
+    pub frames: u64,
+    pub bytes: u64,
+    pub bytes_per_sec_p50: u64,
+    pub bytes_per_sec_p95: u64,
+    pub bytes_per_sec_p99: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientReport {
     pub client_index: usize,
@@ -335,6 +486,13 @@ pub struct ClientReport {
     pub l0_frames_received: u64,
     pub max_l0_gap_ms_burst: f64,
     pub handshake_rtt_ms: f64,
+    pub type_stats: BTreeMap<String, TypeStatReport>,
+    pub l0_latency_p50_ms: f64,
+    pub l0_latency_p95_ms: f64,
+    pub l0_latency_p99_ms: f64,
+    pub l0_latency_samples: u64,
+    pub interp: InterpStatsSnapshot,
+    pub underrun_rate: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,12 +526,13 @@ pub fn render_markdown(report: &LoadReport) -> String {
     md.push_str("# REQ-014 M05 负载测量报告\n\n");
     md.push_str("## 参数与注入说明\n\n");
     md.push_str(&format!(
-        "- clients={}, layout={}, dogs={}, dog_controller={} (实际挂载: {})\n",
+        "- clients={}, layout={}, dogs={}, dog_controller={} (实际挂载: {}), dog_motion={}\n",
         report.params.clients,
         report.params.layout.as_str(),
         report.params.dogs,
         report.params.dog_controller.as_str(),
         report.server.dog_controller_actual,
+        report.params.dog_motion.as_str(),
     ));
     md.push_str(&format!(
         "- ticks={}, rtt_ms={}, jitter_ms={}, loss_pct={:.2}%, seed={}\n",
@@ -383,7 +542,8 @@ pub fn render_markdown(report: &LoadReport) -> String {
         report.params.loss_pct,
         report.params.seed,
     ));
-    md.push_str(&format!("- 丢包模型声明: {}\n\n", report.loss_model_note));
+    md.push_str(&format!("- 丢包模型声明: {}\n", report.loss_model_note));
+    md.push_str("- 插值欠载测量说明: EntityMirror 不调用 set_defs(Lite 缺 def 按根-only 展开,现语义;欠载测量只关心根轨道时序;仅采样 tier>=1,L0 旁路)\n\n");
 
     md.push_str("## 服务器四相位耗时与策略统计\n\n");
     md.push_str(&format!(
@@ -411,12 +571,12 @@ pub fn render_markdown(report: &LoadReport) -> String {
         ));
     }
 
-    md.push_str("\n## 每客户端流量与 L0 突发间隙\n\n");
-    md.push_str("| idx | player | wire_bytes | recv_bytes | frames | B/s P50 | B/s P95 | B/s P99 | L0 帧 | burst L0 max gap (ms) | handshake RTT (ms) |\n");
-    md.push_str("|---|---|---|---|---|---|---|---|---|---|---|\n");
+    md.push_str("\n## 每客户端流量、L0 时延与插值欠载\n\n");
+    md.push_str("| idx | player | wire_bytes | recv_bytes | frames | B/s P50 | B/s P95 | B/s P99 | L0 帧 | burst L0 max gap (ms) | handshake RTT (ms) | L0 lat P50/P95/P99 (ms) | interp total/underrun/clamped/past | underrun% |\n");
+    md.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for c in &report.clients {
         md.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.2} | {:.2} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.2} | {:.2} | {:.2}/{:.2}/{:.2} | {}/{}/{}/{} | {:.2}% |\n",
             c.client_index,
             c.player_id,
             c.wire_bytes,
@@ -428,7 +588,39 @@ pub fn render_markdown(report: &LoadReport) -> String {
             c.l0_frames_received,
             c.max_l0_gap_ms_burst,
             c.handshake_rtt_ms,
+            c.l0_latency_p50_ms,
+            c.l0_latency_p95_ms,
+            c.l0_latency_p99_ms,
+            c.interp.total,
+            c.interp.underrun,
+            c.interp.clamped,
+            c.interp.past_frozen,
+            c.underrun_rate * 100.0,
         ));
+    }
+
+    md.push_str("\n## 逐帧型流量分解\n\n");
+    md.push_str("| idx | class | frames | bytes | share% | B/s P50 | B/s P95 | B/s P99 |\n");
+    md.push_str("|---|---|---|---|---|---|---|---|\n");
+    for c in &report.clients {
+        for (class, st) in &c.type_stats {
+            let share_pct = if c.wire_bytes == 0 {
+                0.0
+            } else {
+                (st.bytes as f64) * 100.0 / (c.wire_bytes as f64)
+            };
+            md.push_str(&format!(
+                "| {} | {} | {} | {} | {:.2}% | {} | {} | {} |\n",
+                c.client_index,
+                class,
+                st.frames,
+                st.bytes,
+                share_pct,
+                st.bytes_per_sec_p50,
+                st.bytes_per_sec_p95,
+                st.bytes_per_sec_p99,
+            ));
+        }
     }
     md
 }
@@ -581,6 +773,9 @@ struct ClientRunOutput {
     l0_frames_received: u64,
     max_l0_gap_ms_burst: f64,
     handshake_rtt_ms: f64,
+    type_stats: BTreeMap<&'static str, TypeStat>,
+    l0_latency_samples_ms: Vec<f64>,
+    interp: InterpStatsSnapshot,
     dog_tracks: BTreeMap<EntityId, DogTrack>,
 }
 
@@ -651,7 +846,7 @@ async fn run_client_task(
             .expect("客户端初始化帧写入");
     }
 
-    let capsule_pos = Vec3::new(layout_pos.x, AGENT_SPAWN_Y, layout_pos.z);
+    let capsule_pos = Vec3::new(layout_pos.x, CAPSULE_SPAWN_Y, layout_pos.z);
 
     let mut read_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut chunk = [0u8; 16 * 1024];
@@ -660,6 +855,7 @@ async fn run_client_task(
     let mut player_id: Option<InputSource> = None;
     let mut handshake_rtt_ms: f64 = 0.0;
     let mut welcome_tick: u64 = 0;
+    let mut welcome_wall_ms: f64 = 0.0;
     let mut self_entity: Option<EntityId> = None;
     let mut possessed = false;
     let mut sent_goodbye = false;
@@ -667,12 +863,19 @@ async fn run_client_task(
     let mut l0_frames_received: u64 = 0;
     let mut last_l0_at: Option<Instant> = None;
     let mut max_l0_gap_ms_burst: f64 = 0.0;
+    let mut l0_latency_samples_ms: Vec<f64> = Vec::new();
+    let mut type_stats: BTreeMap<&'static str, TypeStat> = BTreeMap::new();
+
+    let mut mirror = EntityMirror::new();
+    let mut interp_buf: InterpBuffer<AgentView> = InterpBuffer::new();
+    let mut render_clock = RenderClock::new(DEFAULT_BUFFER_TICKS);
 
     let mut agent_hashes: BTreeMap<EntityId, BodyHash> = BTreeMap::new();
     let mut dog_tracks: BTreeMap<EntityId, DogTrack> = BTreeMap::new();
 
     #[allow(clippy::disallowed_methods)]
     let start_instant = Instant::now();
+    let mut last_advance = start_instant;
     let mut sec_buckets: Vec<u64> = Vec::new();
     let mut retry_ticker = tokio::time::interval(Duration::from_millis(50));
     retry_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -727,9 +930,79 @@ async fn run_client_task(
                         read_buf.extend_from_slice(&chunk[..n]);
                         while let Some(raw) = try_pop_wire_frame(&mut read_buf) {
                             frames += 1;
-                            let Some(s2c) = decode_frame(&raw) else {
+                            let frame_len = raw.len() as u64;
+                            let decoded = decode_frame(&raw);
+                            let class = decoded.as_ref().map_or(UNDECODABLE_CLASS, classify_frame);
+                            if !sent_goodbye {
+                                #[allow(clippy::disallowed_methods)]
+                                let sec = start_instant.elapsed().as_secs() as usize;
+                                accumulate_type(&mut type_stats, class, sec, frame_len);
+                            } else {
+                                accumulate_type_totals_only(&mut type_stats, class, frame_len);
+                            }
+                            let Some(s2c) = decoded else {
                                 continue;
                             };
+                            mirror.apply(&s2c);
+                            match &s2c {
+                                S2C::AgentStatesCompact {
+                                    tick,
+                                    states,
+                                    removed,
+                                    full,
+                                    ..
+                                } => {
+                                    let ids: Vec<EntityId> =
+                                        states.iter().map(|s| s.entity).collect();
+                                    sync_agent_interp(
+                                        &mut interp_buf,
+                                        &mut render_clock,
+                                        &mirror,
+                                        tick.0,
+                                        &ids,
+                                        removed,
+                                        *full,
+                                    );
+                                }
+                                S2C::AgentStatesLite {
+                                    tick,
+                                    states,
+                                    removed,
+                                    full,
+                                    ..
+                                } => {
+                                    let ids: Vec<EntityId> =
+                                        states.iter().map(|s| s.entity).collect();
+                                    sync_agent_interp(
+                                        &mut interp_buf,
+                                        &mut render_clock,
+                                        &mirror,
+                                        tick.0,
+                                        &ids,
+                                        removed,
+                                        *full,
+                                    );
+                                }
+                                S2C::AgentStates {
+                                    tick,
+                                    states,
+                                    removed,
+                                    full,
+                                } => {
+                                    let ids: Vec<EntityId> =
+                                        states.iter().map(|(id, _, _)| *id).collect();
+                                    sync_agent_interp(
+                                        &mut interp_buf,
+                                        &mut render_clock,
+                                        &mirror,
+                                        tick.0,
+                                        &ids,
+                                        removed,
+                                        *full,
+                                    );
+                                }
+                                _ => {}
+                            }
                             if let Some(t) = s2c_tick(&s2c) {
                                 global_max_tick.fetch_max(t, Ordering::Relaxed);
                             }
@@ -740,6 +1013,8 @@ async fn run_client_task(
                                         {
                                             handshake_rtt_ms =
                                                 handshake_t0.elapsed().as_secs_f64() * 1000.0;
+                                            welcome_wall_ms =
+                                                start_instant.elapsed().as_secs_f64() * 1000.0;
                                         }
                                         welcome_tick = tick.0;
                                         player_id = Some(pid);
@@ -769,6 +1044,19 @@ async fn run_client_task(
                                     }
                                 }
                                 S2C::AgentStatesCompact { tick, tier, states, .. } => {
+                                    if tier == 0
+                                        && states.iter().any(|p| Some(p.entity) == self_entity)
+                                    {
+                                        #[allow(clippy::disallowed_methods)]
+                                        let recv_wall_ms =
+                                            start_instant.elapsed().as_secs_f64() * 1000.0;
+                                        l0_latency_samples_ms.push(l0_latency_ms(
+                                            welcome_wall_ms,
+                                            welcome_tick,
+                                            recv_wall_ms,
+                                            tick.0,
+                                        ));
+                                    }
                                     for pose in states {
                                         let pos = Vec3::from_array(pose.root_pos);
                                         if tier == 0 && Some(pose.entity) == self_entity {
@@ -849,6 +1137,16 @@ async fn run_client_task(
                                 _ => {}
                             }
                         }
+                        #[allow(clippy::disallowed_methods)]
+                        let now = Instant::now();
+                        let dt_wall_secs = now.duration_since(last_advance).as_secs_f64();
+                        last_advance = now;
+                        render_clock.advance(dt_wall_secs * 60.0);
+                        for (&id, &tier) in &mirror.agent_tiers {
+                            if tier >= 1 {
+                                let _ = interp_buf.sample(id, render_clock.now());
+                            }
+                        }
                     }
                 }
             }
@@ -866,6 +1164,9 @@ async fn run_client_task(
         l0_frames_received,
         max_l0_gap_ms_burst,
         handshake_rtt_ms,
+        type_stats,
+        l0_latency_samples_ms,
+        interp: interp_buf.stats(),
         dog_tracks,
     }
 }
@@ -892,7 +1193,7 @@ pub fn run_load(cfg: LoadConfig) -> LoadReport {
     server_cfg.listen_addr = "127.0.0.1:0".to_string();
     server_cfg.bodies_dir = repo_assets_dir("bodies");
     server_cfg.policies_dir = repo_assets_dir("policies");
-    server_cfg.agents = build_dog_configs(cfg.dogs, cfg.dog_controller);
+    server_cfg.agents = build_dog_configs(cfg.dogs, cfg.dog_controller, cfg.dog_motion);
 
     let (session, log, store, _resume_from, spawn_next_seq, resume) =
         bootstrap(&server_cfg, || Box::new(SimpleRegistry::builtin())).expect("bootstrap 装配");
@@ -1067,6 +1368,31 @@ pub fn run_load(cfg: LoadConfig) -> LoadReport {
         }
         let counters = &conn_counters[&out.client_index];
         let (bps_p50, bps_p95, bps_p99) = bucket_percentiles(&out.sec_buckets);
+        let type_stats: BTreeMap<String, TypeStatReport> = out
+            .type_stats
+            .into_iter()
+            .map(|(class, st)| {
+                let (p50, p95, p99) = bucket_percentiles(&st.sec_buckets);
+                (
+                    class.to_string(),
+                    TypeStatReport {
+                        frames: st.frames,
+                        bytes: st.bytes,
+                        bytes_per_sec_p50: p50,
+                        bytes_per_sec_p95: p95,
+                        bytes_per_sec_p99: p99,
+                    },
+                )
+            })
+            .collect();
+        let [l0_latency_p50_ms, l0_latency_p95_ms, l0_latency_p99_ms] =
+            latency_percentiles(&out.l0_latency_samples_ms);
+        let l0_latency_samples = out.l0_latency_samples_ms.len() as u64;
+        let underrun_rate = if out.interp.total == 0 {
+            0.0
+        } else {
+            out.interp.underrun as f64 / out.interp.total as f64
+        };
         clients.push(ClientReport {
             client_index: out.client_index,
             player_id: out.player_id.0,
@@ -1082,6 +1408,13 @@ pub fn run_load(cfg: LoadConfig) -> LoadReport {
             l0_frames_received: out.l0_frames_received,
             max_l0_gap_ms_burst: out.max_l0_gap_ms_burst,
             handshake_rtt_ms: out.handshake_rtt_ms,
+            type_stats,
+            l0_latency_p50_ms,
+            l0_latency_p95_ms,
+            l0_latency_p99_ms,
+            l0_latency_samples,
+            interp: out.interp,
+            underrun_rate,
         });
     }
     clients.sort_by_key(|c| c.client_index);

@@ -2245,6 +2245,7 @@ dependencies = [
  "app",
  "bincode",
  "client-core",
+ "lz4_flex",
  "messaging",
  "physics-sim",
  "rapier3d",
