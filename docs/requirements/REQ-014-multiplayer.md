@@ -376,7 +376,7 @@ entity_states_incremental_then_full 全量帧收到空表),单跑/全套/复跑�
     加固回退无确定性锚);全量 ×3 连跑 1933/0/117;R1 四处任务书冲突裁决
     (T8 手算错误认账/狗走 Config.agents/L0 自附身/samples+Eq),R2 授权
     F13 方案 A。协议零改动、零新依赖。
-  - **M05-2a 测量工具补齐(已验收 `ea548d3`)**:InterpStats 四计数
+  - **M05-2a 测量工具补齐(已验收 `ea548d3`;修正 `M05-2a-fix` 已验收 `b621095`)**:InterpStats 四计数
     (AtomicU64,零行为变化)+ load_matrix 逐帧型分类/累计(R1-B 无条件
     总量/秒桶门控)、L0 端到端时延(ceil-rank 百分位)、DogMotion 三态、
     镜像+插值欠载采样(tier>=1,L0 旁路)+ chunk_lz4_probe 探针
@@ -385,6 +385,15 @@ entity_states_incremental_then_full 全量帧收到空表),单跑/全套/复跑�
     M05-1 负载数据受污染,校准一律重测);R1 两处/R2 两处任务书错误裁决。
     验收:12/12 变异击杀,F14/F17 预期存活如实记录;全量 1941/0/104;
     唯一授权 dev-dep lz4_flex(复锁既有 0.11.6,零新包)。
+    **M05-2a-fix(已验收 `b621095`,零生产改动)**:修正 load_matrix 跑前核查
+    发现的两处插值欠载测量失真——tier==2 采样补减 `L2_EXTRA_DELAY_TICKS=24.0`
+    (对齐客户端 `entities.rs:331-335`,修复前 L2 结构性 ~60% 欠载)、采样由
+    TCP `r.read` 改独立 60Hz `render_ticker`(去 chunk 突发读风暴扭曲)+ 拆分
+    L1/L2 统计并暴露 `sec_buckets`/`welcome_tick`/`last_tick`/`interp_render_frames`
+    + T20/T21 与 T19 扩充锚。验收:10/10 预期变异击杀(M1 漏减 24 拍在 T19
+    复现 59.29% 被三重击杀),M11 去 `!sent_goodbye` 门控预期存活如实记录;
+    e2e 38 目标 378/0、clippy/fmt/examples 全绿;同参小场景欠载由
+    7.17%/58.93%(total 8680/7755) 归正为 0.00%/0.00%(total 718/630,154 帧)。
   - **M05-2b 实测与校准(待放行)**:架构师亲跑 §10 四项矩阵;F10 chunk
     配额;分散 10/16 与聚堆 10/16+32 狗两套压测;修订 §5/§8 标 ★ 判据;
     决定 M05b。
