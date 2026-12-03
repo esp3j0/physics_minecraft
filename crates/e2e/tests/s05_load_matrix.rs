@@ -23,10 +23,13 @@ use app::driver::{
     DriverArgs, DriverCommand, bootstrap, spawn_driver_thread, wire_provider_and_new_sim,
 };
 use app::net::assemble_network;
+use client_core::entities::AgentView;
+use client_core::interp::{InterpBuffer, InterpStatsSnapshot};
 use load_matrix::{
-    AGENT_SPAWN_Y, DogController, DogMotion, Layout, Lcg, LoadConfig, TypeStat, accumulate_type,
-    bucket_percentiles, build_dog_configs, classify_frame, l0_latency_ms, latency_percentiles,
-    repo_assets_dir,
+    AGENT_SPAWN_Y, DogController, DogMotion, L2_EXTRA_DELAY_TICKS, Layout, Lcg, LoadConfig,
+    TypeStat, accumulate_type, bucket_percentiles, build_dog_configs, classify_frame,
+    l0_latency_ms, latency_percentiles, repo_assets_dir, sample_interp_frame, sample_tick_for_tier,
+    underrun_rate,
 };
 use messaging::{InputSource, SimCommand};
 use sim_api::proto::{C2S, DebugCounters, S2C, decode_frame, encode_c2s_frame};
@@ -34,7 +37,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use types::glam::{Quat, Vec3};
-use types::{BlockId, BlockPos, ChunkPos, EntityId, EntityState, Tick};
+use types::{BlockId, BlockPos, BodyHash, ChunkPos, EntityId, EntityState, Tick};
 use voxel::{Chunk, SimpleRegistry};
 
 /// T2 迷你 TCP 客户端(真时钟跨 runtime 通信)。
@@ -841,6 +844,117 @@ fn s05_t19_integration_metrics_invariants() {
             jc.get("underrun_rate").is_some(),
             "report.json 缺 underrun_rate"
         );
+
+        // M05-2a-fix:分档守恒、分档欠载率、60Hz 渲染帧上界、拍号与秒桶自洽、report.json 新字段。
+        assert_eq!(
+            c.interp_l1.total + c.interp_l2.total,
+            c.interp.total,
+            "客户端 {} L1+L2 total 必须等于总 interp.total",
+            c.client_index
+        );
+        assert_eq!(
+            c.interp_l1.underrun + c.interp_l2.underrun,
+            c.interp.underrun,
+            "客户端 {} L1+L2 underrun 必须等于总 interp.underrun",
+            c.client_index
+        );
+        assert_eq!(
+            c.interp_l1.clamped + c.interp_l2.clamped,
+            c.interp.clamped,
+            "客户端 {} L1+L2 clamped 必须等于总 interp.clamped",
+            c.client_index
+        );
+        assert_eq!(
+            c.interp_l1.past_frozen + c.interp_l2.past_frozen,
+            c.interp.past_frozen,
+            "客户端 {} L1+L2 past_frozen 必须等于总 interp.past_frozen",
+            c.client_index
+        );
+        assert!(
+            (c.l1_underrun_rate - underrun_rate(c.interp_l1)).abs() < 1e-12,
+            "客户端 {} l1_underrun_rate 公式不一致",
+            c.client_index
+        );
+        assert!(
+            (c.l2_underrun_rate - underrun_rate(c.interp_l2)).abs() < 1e-12,
+            "客户端 {} l2_underrun_rate 公式不一致",
+            c.client_index
+        );
+        assert!(
+            c.interp_render_frames > 0,
+            "客户端 {} interp_render_frames 必须 > 0",
+            c.client_index
+        );
+        assert!(
+            c.interp.total <= c.interp_render_frames * 6,
+            "客户端 {} interp.total({}) 必须 <= interp_render_frames({}) * 6",
+            c.client_index,
+            c.interp.total,
+            c.interp_render_frames
+        );
+        assert!(
+            c.last_tick >= c.welcome_tick,
+            "客户端 {} last_tick({}) 必须 >= welcome_tick({})",
+            c.client_index,
+            c.last_tick,
+            c.welcome_tick
+        );
+        assert!(
+            !c.sec_buckets.is_empty(),
+            "客户端 {} sec_buckets 必须非空",
+            c.client_index
+        );
+        assert_eq!(
+            bucket_percentiles(&c.sec_buckets),
+            (
+                c.bytes_per_sec_p50,
+                c.bytes_per_sec_p95,
+                c.bytes_per_sec_p99,
+            ),
+            "客户端 {} sec_buckets 百分位自洽失败",
+            c.client_index
+        );
+        for (class, st) in &c.type_stats {
+            assert_eq!(
+                bucket_percentiles(&st.sec_buckets),
+                (
+                    st.bytes_per_sec_p50,
+                    st.bytes_per_sec_p95,
+                    st.bytes_per_sec_p99,
+                ),
+                "客户端 {} type_stats[{class}] sec_buckets 百分位自洽失败",
+                c.client_index
+            );
+        }
+        assert!(
+            jc.get("sec_buckets")
+                .and_then(serde_json::Value::as_array)
+                .is_some(),
+            "report.json 缺 sec_buckets 数组"
+        );
+        assert!(
+            jc.get("welcome_tick").is_some(),
+            "report.json 缺 welcome_tick"
+        );
+        assert!(jc.get("last_tick").is_some(), "report.json 缺 last_tick");
+        assert!(
+            jc.get("interp_render_frames").is_some(),
+            "report.json 缺 interp_render_frames"
+        );
+        assert!(jc.get("interp_l1").is_some(), "report.json 缺 interp_l1");
+        assert!(
+            jc.get("l1_underrun_rate").is_some(),
+            "report.json 缺 l1_underrun_rate"
+        );
+        assert!(jc.get("interp_l2").is_some(), "report.json 缺 interp_l2");
+        assert!(
+            jc.get("l2_underrun_rate").is_some(),
+            "report.json 缺 l2_underrun_rate"
+        );
+        assert!(
+            jc["type_stats"]["chunk_data"]["sec_buckets"].is_array(),
+            "report.json type_stats[chunk_data].sec_buckets 必须为数组"
+        );
     }
 
     assert!(
@@ -848,4 +962,120 @@ fn s05_t19_integration_metrics_invariants() {
         "狗根位移必须 > 0.5m(实得 {:?})",
         report.server.dog_displacements_m
     );
+
+    assert!(
+        report.clients.iter().map(|c| c.last_tick).max() >= Some(250),
+        "至少一个客户端 last_tick 必须 >= 250(实得 {:?})",
+        report
+            .clients
+            .iter()
+            .map(|c| c.last_tick)
+            .collect::<Vec<_>>()
+    );
+    let c0 = &report.clients[0];
+    assert!(
+        c0.interp_l1.total > 0 && c0.interp_l2.total > 0,
+        "client 0 应同时含 L1 与 L2 采样(l1={:?}, l2={:?})",
+        c0.interp_l1,
+        c0.interp_l2
+    );
+    let c1 = &report.clients[1];
+    assert!(
+        c1.interp_l2.total > 0 && c1.interp_l2.total > c1.interp_l1.total,
+        "client 1 应以 L2 采样为主(l1={:?}, l2={:?})",
+        c1.interp_l1,
+        c1.interp_l2
+    );
+    assert!(
+        c1.l2_underrun_rate < 0.25,
+        "client 1 L2 欠载率必须 < 0.25(实得 {:.4}, l2={:?})",
+        c1.l2_underrun_rate,
+        c1.interp_l2
+    );
+}
+
+/// M05-2a-fix T20:分档采样时刻(`sample_tick_for_tier`)与欠载率(`underrun_rate`)手算期望。
+#[test]
+fn s05_t20_sample_tick_for_tier_and_underrun_rate() {
+    assert_eq!(L2_EXTRA_DELAY_TICKS, 24.0);
+    assert_eq!(sample_tick_for_tier(50.0, 0), 50.0);
+    assert_eq!(sample_tick_for_tier(50.0, 1), 50.0);
+    assert_eq!(sample_tick_for_tier(50.0, 2), 26.0);
+    assert_eq!(sample_tick_for_tier(10.0, 2), -14.0);
+    assert_eq!(underrun_rate(InterpStatsSnapshot::default()), 0.0);
+    assert_eq!(
+        underrun_rate(InterpStatsSnapshot {
+            total: 8,
+            underrun: 2,
+            clamped: 1,
+            past_frozen: 1,
+        }),
+        0.25
+    );
+}
+
+/// M05-2a-fix T21:`sample_interp_frame` 分档累加、L0 旁路、无轨道忽略与 L2 额外 24 拍延迟(零墙钟手算期望)。
+#[test]
+fn s05_t21_sample_interp_frame_tier_split_and_l2_delay() {
+    let make_view = || AgentView {
+        hash: BodyHash::fnv1a(b"t21"),
+        poses: vec![EntityState {
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            linvel: Vec3::ZERO,
+            angvel: Vec3::ZERO,
+        }],
+    };
+    let snap = |total, underrun, clamped, past_frozen| InterpStatsSnapshot {
+        total,
+        underrun,
+        clamped,
+        past_frozen,
+    };
+
+    let e0 = EntityId::from_parts(0, 1);
+    let e1 = EntityId::from_parts(0, 2);
+    let e2 = EntityId::from_parts(0, 3);
+    let e3 = EntityId::from_parts(0, 4);
+
+    let mut buf = InterpBuffer::<AgentView>::new();
+    buf.push(10, e0, make_view());
+    buf.push(16, e0, make_view());
+    buf.push(40, e1, make_view());
+    buf.push(46, e1, make_view());
+    buf.push(10, e2, make_view());
+    buf.push(40, e2, make_view());
+
+    let mut agent_tiers = BTreeMap::new();
+    agent_tiers.insert(e0, 0);
+    agent_tiers.insert(e1, 1);
+    agent_tiers.insert(e2, 2);
+    agent_tiers.insert(e3, 2);
+
+    let mut l1 = InterpStatsSnapshot::default();
+    let mut l2 = InterpStatsSnapshot::default();
+
+    // 1. render_tick = 43.0: e1@43 区间内; e2@19 区间内; e0 跳过; e3 无轨。
+    sample_interp_frame(&buf, &agent_tiers, 43.0, &mut l1, &mut l2);
+    assert_eq!(l1, snap(1, 0, 0, 0));
+    assert_eq!(l2, snap(1, 0, 0, 0));
+    assert_eq!(buf.stats(), snap(2, 0, 0, 0));
+
+    // 2. render_tick = 50.0: e1@50 raw_dt=4.0>3.0 → underrun+clamped; e2@26 区间内。
+    sample_interp_frame(&buf, &agent_tiers, 50.0, &mut l1, &mut l2);
+    assert_eq!(l1, snap(2, 1, 1, 0));
+    assert_eq!(l2, snap(2, 0, 0, 0));
+    assert_eq!(buf.stats(), snap(4, 1, 1, 0));
+
+    // 3. render_tick = 34.0: e1@34 <= 40 → past_frozen; e2@10 <= 10 → past_frozen。
+    sample_interp_frame(&buf, &agent_tiers, 34.0, &mut l1, &mut l2);
+    assert_eq!(l1, snap(3, 1, 1, 1));
+    assert_eq!(l2, snap(3, 0, 0, 1));
+    assert_eq!(buf.stats(), snap(6, 1, 1, 2));
+
+    // 4. render_tick = 66.0: e1@66 raw_dt=20.0 → underrun+clamped; e2@42 raw_dt=2.0<=3.0 → underrun 不 clamped。
+    sample_interp_frame(&buf, &agent_tiers, 66.0, &mut l1, &mut l2);
+    assert_eq!(l1, snap(4, 2, 2, 1));
+    assert_eq!(l2, snap(4, 1, 0, 1));
+    assert_eq!(buf.stats(), snap(8, 3, 2, 2));
 }

@@ -50,6 +50,11 @@ const DEFAULT_VIEW_DISTANCE: u8 = 8;
 /// 丢包 RTO 近似声明(写入报告)。
 pub const LOSS_APPROX_NOTE: &str =
     "TCP 不可真丢字节;代理每读出一段按 loss_pct% 概率追加 +200ms 延迟作为 RTO 近似";
+/// tier 2(Lite)额外采样延迟(tick;与 `crates/client/src/entities.rs::L2_EXTRA_DELAY_TICKS` 同值 24.0,
+/// 总缓冲 12 + 24 = 36 拍 = 600ms,REQ-014 §6)。
+pub const L2_EXTRA_DELAY_TICKS: f64 = 24.0;
+/// 模拟客户端 60Hz 渲染帧采样间隔(微秒;16_667us ≈ 1/60s)。
+const RENDER_FRAME_INTERVAL_MICROS: u64 = 16_667;
 
 // ===================================================================== 纯逻辑
 
@@ -177,6 +182,51 @@ pub fn latency_percentiles(samples: &[f64]) -> [f64; 3] {
         sorted[idx]
     };
     [pick(0.50), pick(0.95), pick(0.99)]
+}
+
+/// 按 LOD 档位计算插值采样时刻(`tier == 2` 减 `L2_EXTRA_DELAY_TICKS`,其余原值,不钳零;
+/// 对齐 `crates/client/src/entities.rs:331-335`)。
+pub fn sample_tick_for_tier(render_tick: f64, tier: u8) -> f64 {
+    if tier == 2 {
+        render_tick - L2_EXTRA_DELAY_TICKS
+    } else {
+        render_tick
+    }
+}
+
+/// 欠载率(`underrun / total`, `total == 0` 返回 `0.0`)。
+pub fn underrun_rate(stats: InterpStatsSnapshot) -> f64 {
+    if stats.total == 0 {
+        0.0
+    } else {
+        stats.underrun as f64 / stats.total as f64
+    }
+}
+
+/// 执行一帧插值采样并通过采样前后 `InterpBuffer::stats()` 差值分档累加到 `l1` / `l2`
+/// (零 `client-core` 改动)。`tier == 1` 计入 `l1`,`tier == 2` 计入 `l2`,其余(含 `tier == 0` L0 旁路)跳过。
+pub fn sample_interp_frame(
+    interp_buf: &InterpBuffer<AgentView>,
+    agent_tiers: &BTreeMap<EntityId, u8>,
+    render_tick: f64,
+    l1: &mut InterpStatsSnapshot,
+    l2: &mut InterpStatsSnapshot,
+) {
+    for (&id, &tier) in agent_tiers {
+        let target = match tier {
+            1 => &mut *l1,
+            2 => &mut *l2,
+            _ => continue,
+        };
+        let sample_tick = sample_tick_for_tier(render_tick, tier);
+        let before = interp_buf.stats();
+        let _ = interp_buf.sample(id, sample_tick);
+        let after = interp_buf.stats();
+        target.total += after.total - before.total;
+        target.underrun += after.underrun - before.underrun;
+        target.clamped += after.clamped - before.clamped;
+        target.past_frozen += after.past_frozen - before.past_frozen;
+    }
 }
 
 /// 单向代理延迟抽样(ms):基础 `rtt_ms / 2.0` + 均匀抖动 `±jitter_ms / 2.0` +
@@ -468,6 +518,7 @@ pub struct TypeStatReport {
     pub bytes_per_sec_p50: u64,
     pub bytes_per_sec_p95: u64,
     pub bytes_per_sec_p99: u64,
+    pub sec_buckets: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -493,6 +544,14 @@ pub struct ClientReport {
     pub l0_latency_samples: u64,
     pub interp: InterpStatsSnapshot,
     pub underrun_rate: f64,
+    pub sec_buckets: Vec<u64>,
+    pub welcome_tick: u64,
+    pub last_tick: u64,
+    pub interp_render_frames: u64,
+    pub interp_l1: InterpStatsSnapshot,
+    pub l1_underrun_rate: f64,
+    pub interp_l2: InterpStatsSnapshot,
+    pub l2_underrun_rate: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -543,7 +602,7 @@ pub fn render_markdown(report: &LoadReport) -> String {
         report.params.seed,
     ));
     md.push_str(&format!("- 丢包模型声明: {}\n", report.loss_model_note));
-    md.push_str("- 插值欠载测量说明: EntityMirror 不调用 set_defs(Lite 缺 def 按根-only 展开,现语义;欠载测量只关心根轨道时序;仅采样 tier>=1,L0 旁路)\n\n");
+    md.push_str("- 插值欠载测量说明: 60Hz 定时采样(16.667ms); tier==1 按 render_clock.now(), tier==2 按 render_clock.now()-24.0(对齐客户端 L2_EXTRA_DELAY_TICKS); tier==0 L0 旁路; EntityMirror 不调 set_defs(只关心根轨道时序)\n\n");
 
     md.push_str("## 服务器四相位耗时与策略统计\n\n");
     md.push_str(&format!(
@@ -572,11 +631,11 @@ pub fn render_markdown(report: &LoadReport) -> String {
     }
 
     md.push_str("\n## 每客户端流量、L0 时延与插值欠载\n\n");
-    md.push_str("| idx | player | wire_bytes | recv_bytes | frames | B/s P50 | B/s P95 | B/s P99 | L0 帧 | burst L0 max gap (ms) | handshake RTT (ms) | L0 lat P50/P95/P99 (ms) | interp total/underrun/clamped/past | underrun% |\n");
-    md.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    md.push_str("| idx | player | wire_bytes | recv_bytes | frames | B/s P50 | B/s P95 | B/s P99 | L0 帧 | burst L0 max gap (ms) | handshake RTT (ms) | L0 lat P50/P95/P99 (ms) | interp total/underrun/clamped/past | underrun% | render_frames | L1 t/u/c/p (u%) | L2 t/u/c/p (u%) |\n");
+    md.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for c in &report.clients {
         md.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.2} | {:.2} | {:.2}/{:.2}/{:.2} | {}/{}/{}/{} | {:.2}% |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.2} | {:.2} | {:.2}/{:.2}/{:.2} | {}/{}/{}/{} | {:.2}% | {} | {}/{}/{}/{} ({:.2}%) | {}/{}/{}/{} ({:.2}%) |\n",
             c.client_index,
             c.player_id,
             c.wire_bytes,
@@ -596,6 +655,17 @@ pub fn render_markdown(report: &LoadReport) -> String {
             c.interp.clamped,
             c.interp.past_frozen,
             c.underrun_rate * 100.0,
+            c.interp_render_frames,
+            c.interp_l1.total,
+            c.interp_l1.underrun,
+            c.interp_l1.clamped,
+            c.interp_l1.past_frozen,
+            c.l1_underrun_rate * 100.0,
+            c.interp_l2.total,
+            c.interp_l2.underrun,
+            c.interp_l2.clamped,
+            c.interp_l2.past_frozen,
+            c.l2_underrun_rate * 100.0,
         ));
     }
 
@@ -777,6 +847,11 @@ struct ClientRunOutput {
     l0_latency_samples_ms: Vec<f64>,
     interp: InterpStatsSnapshot,
     dog_tracks: BTreeMap<EntityId, DogTrack>,
+    welcome_tick: u64,
+    last_tick: u64,
+    interp_render_frames: u64,
+    interp_l1: InterpStatsSnapshot,
+    interp_l2: InterpStatsSnapshot,
 }
 
 fn s2c_tick(msg: &S2C) -> Option<u64> {
@@ -869,19 +944,28 @@ async fn run_client_task(
     let mut mirror = EntityMirror::new();
     let mut interp_buf: InterpBuffer<AgentView> = InterpBuffer::new();
     let mut render_clock = RenderClock::new(DEFAULT_BUFFER_TICKS);
+    let mut client_max_tick: u64 = 0;
+    let mut interp_render_frames: u64 = 0;
+    let mut interp_l1 = InterpStatsSnapshot::default();
+    let mut interp_l2 = InterpStatsSnapshot::default();
 
     let mut agent_hashes: BTreeMap<EntityId, BodyHash> = BTreeMap::new();
     let mut dog_tracks: BTreeMap<EntityId, DogTrack> = BTreeMap::new();
 
     #[allow(clippy::disallowed_methods)]
     let start_instant = Instant::now();
-    let mut last_advance = start_instant;
     let mut sec_buckets: Vec<u64> = Vec::new();
     let mut retry_ticker = tokio::time::interval(Duration::from_millis(50));
     retry_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut keepalive_ticker = tokio::time::interval(Duration::from_secs(2));
     keepalive_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     keepalive_ticker.tick().await;
+    let mut render_ticker =
+        tokio::time::interval(Duration::from_micros(RENDER_FRAME_INTERVAL_MICROS));
+    render_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    render_ticker.tick().await;
+    #[allow(clippy::disallowed_methods)]
+    let mut last_advance = Instant::now();
 
     loop {
         tokio::select! {
@@ -912,6 +996,22 @@ async fn run_client_task(
 
             _ = keepalive_ticker.tick(), if !sent_goodbye => {
                 let _ = w.write_all(&encode_c2s_frame(&C2S::Ping)).await;
+            }
+
+            _ = render_ticker.tick(), if !sent_goodbye => {
+                #[allow(clippy::disallowed_methods)]
+                let now = Instant::now();
+                let dt_wall_secs = now.duration_since(last_advance).as_secs_f64();
+                last_advance = now;
+                render_clock.advance(dt_wall_secs * 60.0);
+                interp_render_frames += 1;
+                sample_interp_frame(
+                    &interp_buf,
+                    &mirror.agent_tiers,
+                    render_clock.now(),
+                    &mut interp_l1,
+                    &mut interp_l2,
+                );
             }
 
             read_res = r.read(&mut chunk) => {
@@ -1004,6 +1104,7 @@ async fn run_client_task(
                                 _ => {}
                             }
                             if let Some(t) = s2c_tick(&s2c) {
+                                client_max_tick = client_max_tick.max(t);
                                 global_max_tick.fetch_max(t, Ordering::Relaxed);
                             }
                             match s2c {
@@ -1137,16 +1238,6 @@ async fn run_client_task(
                                 _ => {}
                             }
                         }
-                        #[allow(clippy::disallowed_methods)]
-                        let now = Instant::now();
-                        let dt_wall_secs = now.duration_since(last_advance).as_secs_f64();
-                        last_advance = now;
-                        render_clock.advance(dt_wall_secs * 60.0);
-                        for (&id, &tier) in &mirror.agent_tiers {
-                            if tier >= 1 {
-                                let _ = interp_buf.sample(id, render_clock.now());
-                            }
-                        }
                     }
                 }
             }
@@ -1168,6 +1259,11 @@ async fn run_client_task(
         l0_latency_samples_ms,
         interp: interp_buf.stats(),
         dog_tracks,
+        welcome_tick,
+        last_tick: client_max_tick,
+        interp_render_frames,
+        interp_l1,
+        interp_l2,
     }
 }
 
@@ -1381,6 +1477,7 @@ pub fn run_load(cfg: LoadConfig) -> LoadReport {
                         bytes_per_sec_p50: p50,
                         bytes_per_sec_p95: p95,
                         bytes_per_sec_p99: p99,
+                        sec_buckets: st.sec_buckets,
                     },
                 )
             })
@@ -1388,11 +1485,9 @@ pub fn run_load(cfg: LoadConfig) -> LoadReport {
         let [l0_latency_p50_ms, l0_latency_p95_ms, l0_latency_p99_ms] =
             latency_percentiles(&out.l0_latency_samples_ms);
         let l0_latency_samples = out.l0_latency_samples_ms.len() as u64;
-        let underrun_rate = if out.interp.total == 0 {
-            0.0
-        } else {
-            out.interp.underrun as f64 / out.interp.total as f64
-        };
+        let total_underrun_rate = underrun_rate(out.interp);
+        let l1_underrun_rate = underrun_rate(out.interp_l1);
+        let l2_underrun_rate = underrun_rate(out.interp_l2);
         clients.push(ClientReport {
             client_index: out.client_index,
             player_id: out.player_id.0,
@@ -1414,7 +1509,15 @@ pub fn run_load(cfg: LoadConfig) -> LoadReport {
             l0_latency_p99_ms,
             l0_latency_samples,
             interp: out.interp,
-            underrun_rate,
+            underrun_rate: total_underrun_rate,
+            sec_buckets: out.sec_buckets,
+            welcome_tick: out.welcome_tick,
+            last_tick: out.last_tick,
+            interp_render_frames: out.interp_render_frames,
+            interp_l1: out.interp_l1,
+            l1_underrun_rate,
+            interp_l2: out.interp_l2,
+            l2_underrun_rate,
         });
     }
     clients.sort_by_key(|c| c.client_index);
