@@ -3,7 +3,9 @@
 - 状态:**定稿**(2026-11-26 用户拍板;[#28](https://github.com/esp3j0/physics_minecraft/issues/28);
   架构师合稿 gemini 独立分析;M01 已验收 `11229ab`;M02a-1 已验收 `4fe3a7b`;
   M02a-2 已验收 `8e58db9`+`1722640`;M02b 已验收 `ecb9654`;M03 已验收 `f117835`;
-  M04a 已验收 `8b5c112`;M04b-1 已验收 `6db0333`;M04b-2 已验收 `d28654e`)
+  M04a 已验收 `8b5c112`;M04b-1 已验收 `6db0333`;M04b-2 已验收 `d28654e`;
+  M05-1 已验收 `c04ecbb`;M05-2a 已验收 `ea548d3` + M05-2a-fix `b621095`;
+  M05-2b 实测校准完成 `5674589`;M05b 已验收 `d7ab9aa`)
 - 上游:REQ-013 §2/§3(多人预设计承诺:权威表、Transport trait、枚举只追加、
   Sequenced/InputAck/Correction 预留、ObserveCadence、兴趣裁剪、≤64KB/s 初始目标)
 - 独立分析:gemini + 架构师双独立稿合稿;逐条裁决与代码核实见 §12 索引
@@ -131,8 +133,8 @@ lite 的 motion_flags(低 7 位水平速率量化 0..6.35m/s、最高位 frozen/
   (包内显式,不依赖观察者中心);`LiteAgentPose { entity, rel_pos: [u8;6],
   yaw: [u8;2], motion_flags: u8 }` = **12B/狗**;rel_pos 3×u16 步长 1/32m
   (±1024m,覆盖 vd_max=32 即 512m 与全高);yaw u16 全圆。
-- 预留 S2C=18 `ChunkDataCompressed { pos, lz4: Vec<u8> }`(lz4_flex 0.11.6 已在
-  Cargo.lock,零新依赖;M05 实测突发后决定是否立项 M05b)。
+- S2C=18 `ChunkDataCompressed { pos, lz4: Vec<u8> }`(M05b `d7ab9aa` 已落地;`lz4_flex 0.11.6`
+  零新依赖;仅经 `C2S::SetAgentStream { lod: true }` 协商连接启用,未协商连接保持 `S2C::ChunkData` 保 ACM8)。
 - 帧开销(估算):Compact 14B、Lite 21B、Meta 6B(含 4B 长度前缀;vec 长 >250
   时 +2B/字段,公式按最坏另计)。
 
@@ -179,7 +181,7 @@ entity_states_incremental_then_full 全量帧收到空表),单跑/全套/复跑�
 
 (单位 KB/s;实测口径 = 剔除首连 `chunk_data` 秒桶后的稳态满帧字节[含 4B 头,4B 头占 32 狗稳态 2.14%] + **每帧 40B TCP/IP 头估算**[~91.8 帧/s ≈ +3.59 KB/s,+21.4%];如实标注估算成分,不伪造 NIC 含头实测。附身四足 L0 折算依据 = M04a golden 185B/帧@60Hz = 10.84 KB/s,胶囊 L0 实测 37.6B/帧 = 2.20 KB/s。Cluster N=4/10/16 多人实测均值因 3.5m 圆内玩家胶囊占部分 L1 名额而低于单人全狗 L1 上界。ACM5 已据此由初始 64KB/s 收紧定标为 **≤32 KB/s**。)
 
-**chunk 加入突发(M05-2b 实测)**:单 chunk raw 满帧 **98,316 B**(4B 头 + 98,312B 载荷),289 块首连突发 **28.41 MB/客户端**;全局 `CHUNK_PACE_PER_TICK=8`(480 块/s)下 1/4/10/16 人并发登入突发分别持续 `1s / 3s / 7s / 10s`(16 人总出流 **454.6 MB**)。`chunk_lz4_probe` 实测 `lz4_flex` 压缩后单块 **417 B**(Superflat,0.0042,236×)~**587 B**(Scatter 密度 0.8,0.0060,167×),压缩耗时仅 `0.023–0.053 ms`,289 块骤降至 **120–170 KB/客户端**(16 人总出流 `1.9–2.7 MB`,-99.4%)→ **已裁定立项 M05b `ChunkDataCompressed`(S2C=18)**。
+**chunk 加入突发(M05-2b 实测 + M05b 落地复核)**:单 chunk raw 满帧 **98,316 B**(4B 头 + 98,312B 载荷),289 块首连突发 **28.41 MB/客户端**;全局 `CHUNK_PACE_PER_TICK=8`(480 块/s)下 1/4/10/16 人并发登入突发分别持续 `1s / 3s / 7s / 10s`(16 人总出流 **454.6 MB**)。`chunk_lz4_probe` 实测 `lz4_flex` 压缩后单块 **417 B**(Superflat,0.0042,236×)~**587 B**(Scatter 密度 0.8,0.0060,167×),压缩耗时仅 `0.023–0.053 ms`。**M05b(`d7ab9aa`)落地实测**:协商连接 289 块首连突发由 `28,413,324 B` 骤降至 **`122,536 B`(`119.7 KB/客户端`,单块满帧精确 `424 B`,-99.57%,232×,`chunk_data` raw = 0)**,16 人并发总出流 **`454.6 MB → 1.92 MB`**;原装交互 `client --connect --view-distance 6` 线上抓包实证 `169` 块首连突发 `71,656 B`(移动后续增 `13` 块共 `182` 块 `77,168 B`,均 `424.0 B/块`),`S2C_1 = 0`。
 
 ## 6 客户端插值与表现
 
@@ -275,10 +277,11 @@ entity_states_incremental_then_full 全量帧收到空表),单跑/全套/复跑�
 - F10 **chunk 流空转与无界 drain**(静止每 100ms 重建 289 节点方形;
   driver.rs:2531 同步逐块 provider.get)→ 静止短路(M02a 已落地)+ 出网限速
   `CHUNK_PACE_PER_TICK=8`(M02a-1 已落地)。
-  **M05-2b 裁定(2026-12-03)**:出网限速 8 块/拍在 v1 2–4 人下 ACM10 达标
-  (32–48ms),维持不变;但实测 `Spread N=10/16` 首连 `Orchestrate P99` 飙至
-  `13.33 / 26.09 ms`(稳态仅 0.06–0.09ms),源于同步逐块 `provider.get` 无全局
-  每拍读块上限 → **建议随 M05b 一并加全局每拍读块配额(≤16 块/拍)**。
+  **M05b 已落地(`d7ab9aa`)**:出网限速 8 块/拍维持不变;驱动侧新增 `PendingStreams::drain_budgeted`
+  与全局每拍读块上限 `STREAM_CHUNKS_BUDGET_PER_TICK = 16`(热+冷合计,跨拍 FIFO 续读,已断连
+  `reply.is_closed()` 零配额丢弃)。实测 16 人并发首连 `Orchestrate P99` 显著压降:
+  `Cluster 32 狗 N=16` **`13.30 → 2.08 ms`**(-84.4%),`Cluster N=4` `3.80 → 2.17 ms`,
+  `Spread N=10/16` **`13.33 → 7.12 ms` / `26.09 → 11.30 ms`**(-46.6%/-56.7%)。
 - F11 **单线程 runtime**(app/main.rs:31)与 sim/IO 争核 → 网络独立 runtime
   或驱动专属线程;M05(压测前置,否则测到的是互锁噪音)。
   **已落地**(M05-1 `c04ecbb`):`driver::spawn_driver_thread` 起专属 OS 线程
@@ -314,7 +317,7 @@ entity_states_incremental_then_full 全量帧收到空表),单跑/全套/复跑�
   - 32 只 13 连杆活跃狗(1–16 客户端):`Sim P95 ≤ 10.5 ms`、ΣP95 **≤ 12.0 ms**(实测 1–16 人 `10.80–11.17 ms`,`Sim` 恒 `9.49–9.60 ms`,`Emit` `0.10–0.38 ms`);
   - 单服 60Hz 活跃 13 连杆主体物理上限 **~52–56 只**(48 狗 ΣP95 `16.57ms`,64 狗 `Sim P95 16.94–18.79ms`);
   - `policy_timeouts = 0` @≤64 狗(实测 64 狗 `Control P95=1.64ms`,零超时);
-  - 10–16 人并发首连 `Orchestrate P99` 尖峰(`13.33 / 26.09 ms`)归入 F10 读块上限治理项。
+  - 10–16 人并发首连 `Orchestrate P99` 尖峰已于 M05b(`d7ab9aa`)以 F10 全局读块配额(`≤16 块/拍`)治理(`Cluster32 N=16` `13.30 → 2.08 ms`,`Spread N=10/16` `13.33 → 7.12 ms` / `26.09 → 11.30 ms`)。
 - ACM7 L0 端到端 P95 ≤ RTT+2 tick(局域网);自身 60Hz 平滑;L1 插值(10Hz/200ms)在 LAN/无丢包下欠载 <0.5%(实测 `0.11–0.17%`);换档混合 ≤150ms 不闪跳、L2 静姿+摆腿远距可接受(M05-2b 本机 780M 实机截图架构师亲视通过)。
 - ACM8 未发 SetAgentStream 的连接(旧 viewer/既有自动化)**稳态**(无出站
   积压)帧序列逐位不变(golden;M04a)。积压时 P2 最新覆盖丢旧不丢新,对
@@ -322,7 +325,7 @@ entity_states_incremental_then_full 全量帧收到空表),单跑/全套/复跑�
   整段线字节逐位锚由「末帧 EntityStates 等价 + 字节数/帧数单调」取代。
 - ACM9 100ms RTT + ±15ms 抖动 + 1% 丢包(保序 TCP 代理,+200ms 近似 RTO):
   状态收敛无幽灵无崩溃;10Hz/200ms 下 **L1 欠载率 ≤ 5%(钳制 ≤ 2%)、L2 欠载率 ≤ 1%(钳制 ≤ 0.5%)**(实测 3-seed 中位 L1 `2.63% / 0.60%`、L2 `0.28% / 0.00%`,双人 `2.74% / 0.55%`);手感 = 握手 RTT(实测 `117–124 ms`)+ 单向抖动(`l0_lat P95-P50 ≈ 110 ms`)记录在案。
-- ACM10 局域网/低 RTT 无丢包(`RTT ≤ 30ms ±15ms, 0% loss`,1–16 客户端并发首连)下,chunk 首连突发期间 **L0 专流最大帧间隙 ≤ 50 ms**(实测 `RTT=0` 全组 `32.1–38.7 ms`,`RTT=30±15` `46.4–47.8 ms`);同时记录 1% 丢包 TCP RTO HOL ~210–226ms(§11 风险②)及百兆 LAN 未压缩 28.4MB 突发阻塞风险(归 M05b `ChunkDataCompressed` 根治)。
+- ACM10 局域网/低 RTT 无丢包(`RTT ≤ 30ms ±15ms, 0% loss`,1–16 客户端并发首连)下,chunk 首连突发期间 **L0 专流最大帧间隙 ≤ 50 ms**(M05-2b 实测 `RTT=0` 全组 `32.1–38.7 ms`,`RTT=30±15` `46.4–47.8 ms`;M05b `d7ab9aa` `ChunkDataCompressed` 落地后 289 块突发由 `28.41 MB` 压至 `122.5 KB/客户端`[-99.57%],根治百兆 LAN 未压缩突发阻塞风险,N=1..16 L0 突发最大间隙实测 `34.4–37.3 ms`;1% 丢包 TCP RTO HOL ~210–229ms 属 §11 风险②记录在案)。
 
 ## 9 单元划分
 
@@ -428,10 +431,26 @@ entity_states_incremental_then_full 全量帧收到空表),单跑/全套/复跑�
     亲视通过 ACM7/ACM3;全部临时补丁逐一还原且 `git status` 干净。
     修订 §5/§6/§7/§8/§10,裁定立项 **M05b(`ChunkDataCompressed` + F10 读块上限)**,
     不立项 `PolicyWorker` 扩池 / F9 持久化 / F12 redb 读池。
-- **M05b(已裁定立项,待用户放行派发)**:**仅含 `ChunkDataCompressed`(S2C=18,
-  `lz4_flex` 零新依赖,旧客户端回退未压缩保 ACM8)+ F10 `driver.rs` 全局每拍
-  `provider.get` 读块上限(`≤16 块/拍`)**;`PolicyWorker` 扩池经 M05-2b 实测证明
-  不需要,移出 M05b 范围。
+- **M05b `ChunkDataCompressed` 与 F10 全局读块配额(已验收,2026-12-04,`d7ab9aa`)**:
+  - 范围:仅含 `S2C::ChunkDataCompressed`(判别值 18,复用既有 `lz4_flex 0.11.6` 零新依赖;
+    `CHUNK_UNCOMPRESSED_MAX = 512 KiB` 防炸弹 + `consumed == raw.len()` 精确消费校验;网络
+    runtime `chunk_stream::run_pump` 侧按 `SetAgentStream { lod }` 开关压缩,sim 驱动与
+    `local.rs` 零开销,未协商旧客户端回退 `ChunkData` 保 ACM8)+ F10 `driver.rs`
+    `PendingStreams::drain_budgeted(STREAM_CHUNKS_BUDGET_PER_TICK = 16)`(跨拍 FIFO 续读,
+    已断连零配额丢弃)+ `client-core`/`client` 透明解压接入 + `load_matrix.rs`
+    `chunk_data_compressed` 统计与弱网 `retry_ticker` 重复生胶囊缺陷永久修复(`T22`)。
+    `PolicyWorker` 扩池经 M05-2b 实测证明不需要,不立项。
+  - 独立验收:架构师逐行审 10 文件 diff(`Cargo.lock` 仅增 `sim-api→lz4_flex` 边、零新包;
+    `net.rs` 保留既有私函名 `route_priority`);16 项变异自证 **14/14 预期击杀**(`G1–G8,
+    G10–G14, G15b`)+ `G9`(出队前置 `is_closed` 快路径被下游 `G10` 覆盖)/`G15`(保留
+    `Welcome reset()` 仍防 0 狗 40ms 重复生胶囊,全回退 `G15b` 击杀 T22)两项如实记录存活;
+    全量 workspace 门禁 clippy 零警告 / fmt 通过 / 复跑 **104 目标 `1,952 passed / 0 failed
+    / 117 ignored`**(首跑高并发 D 盘紧缺下既有 `compound_shapes` 偶发超时 1 次,单跑 10/10
+    绿如实记录);实测复核 289 块突发 `28.41 MB → 122,536 B`(-99.57%,`raw=0`),`Cluster32
+    N=16` `Orchestrate P99` `13.30 → 2.08 ms`(`Spread N=10/16` `13.33 → 7.12 ms` /
+    `26.09 → 11.30 ms`),原装 `load_matrix` ACM9 弱网 `spawned=1, L1u=2.71%, L2u=0.45%`,
+    原装交互 `client --connect --view-distance 6` 线上抓包实证 `C2S_13=1, S2C_18=169(71,656 B)
+    → 182(77,168 B), S2C_1=0, alive=True`。
 - **M06(可选)预测+校正**:仅限单连杆 capsule 身体或根位移近似
   (Correction 现 schema 单连杆,13 连杆 RL 主体永久走 L0 权威专流);
   启用 InputAck/Correction 预留位。WAN 需求出现再立。
