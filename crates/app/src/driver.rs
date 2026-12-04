@@ -823,11 +823,23 @@ struct OrchestrationCounters {
     chunks_unloaded: u64,
 }
 
-/// 驱动持有的挂起 chunk 流请求(REQ-003 §4.4:网络侧经 NetUp 上行后由驱动
-/// 持有;每拍末端 drain,oneshot 回执——永不阻塞 tick)。
-#[derive(Debug, Default)]
+/// F10 全局每拍 `StreamChunks` 读块上限(REQ-014 §7 F10 / M05-2b 裁定)。
+/// 同时计入 session 热块克隆与 provider 冷块读取,防止多客户端并发首连导致
+/// `Orchestrate P99` 尖峰。
+pub const STREAM_CHUNKS_BUDGET_PER_TICK: usize = 16;
+
+struct ActiveStreamJob {
+    remaining: std::collections::VecDeque<types::ChunkPos>,
+    acc: Vec<(types::ChunkPos, voxel::Chunk)>,
+    reply: tokio::sync::oneshot::Sender<Vec<(types::ChunkPos, voxel::Chunk)>>,
+}
+
+/// 驱动持有的挂起 chunk 流请求(REQ-003 §4.4 / REQ-014 §7 F10:网络侧经 NetUp 上行后
+/// 由驱动 FIFO 持有;每拍末端按全局配额续读,oneshot 回执——永不阻塞 tick)。
+#[derive(Default)]
 struct PendingStreams {
     queue: std::collections::VecDeque<DriverCommand>,
+    active: Option<ActiveStreamJob>,
 }
 
 impl PendingStreams {
@@ -835,9 +847,75 @@ impl PendingStreams {
         self.queue.push_back(cmd);
     }
 
-    /// 取走全部挂起请求(取走即清;同拍编排点处理)。
-    fn drain(&mut self) -> std::collections::vec_deque::Drain<'_, DriverCommand> {
-        self.queue.drain(..)
+    /// 按每拍配额 `budget` 续读挂起的 `StreamChunks` 请求(FIFO + 跨拍续读):
+    /// 返回本拍实读块数(`<= budget`);已断开或空负载请求不耗配额。
+    fn drain_budgeted(
+        &mut self,
+        budget: usize,
+        mut fetch: impl FnMut(types::ChunkPos) -> voxel::Chunk,
+    ) -> usize {
+        let mut used = 0;
+        while used < budget {
+            if self.active.is_none() {
+                let Some(cmd) = self.queue.pop_front() else {
+                    break;
+                };
+                let DriverCommand::StreamChunks {
+                    load,
+                    unload: _,
+                    reply,
+                } = cmd
+                else {
+                    // 队列只收 StreamChunks(见命令分支);误入 = 编程错误,fail-stop。
+                    panic!("挂起流队列出现非 StreamChunks 指令:一致性违规(fail-stop)");
+                };
+                if reply.is_closed() {
+                    continue;
+                }
+                if load.is_empty() {
+                    let _ = reply.send(Vec::new());
+                    continue;
+                }
+                let cap = load.len();
+                self.active = Some(ActiveStreamJob {
+                    remaining: load.into(),
+                    acc: Vec::with_capacity(cap),
+                    reply,
+                });
+            }
+            if self
+                .active
+                .as_ref()
+                .expect("active 已在上方填充")
+                .reply
+                .is_closed()
+            {
+                self.active = None;
+                continue;
+            }
+            let done = {
+                let job = self.active.as_mut().expect("active 已在上方填充");
+                while used < budget {
+                    let Some(pos) = job.remaining.pop_front() else {
+                        break;
+                    };
+                    let chunk = fetch(pos);
+                    job.acc.push((pos, chunk));
+                    used += 1;
+                }
+                job.remaining.is_empty()
+            };
+            if done {
+                let finished = self.active.take().expect("active 必为 Some");
+                let _ = finished.reply.send(finished.acc);
+            }
+        }
+        used
+    }
+
+    #[cfg(test)]
+    fn is_idle(&self) -> bool {
+        self.active.is_none() && self.queue.is_empty()
     }
 }
 
@@ -2877,49 +2955,32 @@ fn orchestrate(
         }
     }
 
-    // ④ chunk 流请求(REQ-003 §4.4):批量取数 + oneshot 回执(同拍编排点;
-    // unload 无模拟动作——chunk 流是纯视图,模拟侧装载/票据由观察者命令化
-    // 负责)。provider.get 毫秒级(REQ-002 §4.3),16 chunk/泵批处理可接受。
-    for cmd in pending_streams.drain() {
-        let DriverCommand::StreamChunks {
-            load,
-            unload: _,
-            reply,
-        } = cmd
-        else {
-            // 队列只收 StreamChunks(见命令分支);误入 = 编程错误,fail-stop。
-            panic!("挂起流队列出现非 StreamChunks 指令:一致性违规(fail-stop)");
+    // ④ chunk 流请求(REQ-003 §4.4 / REQ-014 §7 F10):按全局每拍配额续读 + oneshot 回执
+    // (unload 无模拟动作——chunk 流是纯视图,模拟侧装载/票据由观察者命令化负责)。
+    let _ = pending_streams.drain_budgeted(STREAM_CHUNKS_BUDGET_PER_TICK, |pos| {
+        // 世界/维度:进程单世界单维度(v1 共识;shard_of_position 同款取值)。
+        let key = ChunkKey {
+            world: types::WorldId(0),
+            dim: types::DimensionId(0),
+            pos,
         };
-        let mut chunks = Vec::with_capacity(load.len());
-        for pos in load {
-            // 世界/维度:进程单世界单维度(v1 共识;shard_of_position 同款取值)。
-            let key = ChunkKey {
-                world: types::WorldId(0),
-                dim: types::DimensionId(0),
-                pos,
-            };
-            // REQ-014 M01 F3:活跃热块优先读 session,未加载走 provider 兜底。
-            let shard =
-                types::ShardId::new(types::WorldId(0), types::DimensionId(0), pos.shard_of());
-            let chunk =
-                if session.shard_ids().contains(&shard) && session.is_chunk_loaded(shard, pos) {
-                    counters.chunks_loaded_hot += 1;
-                    session
-                        .voxel_chunk(shard, pos)
-                        .expect("is_chunk_loaded 蕴含 voxel_chunk Some")
-                        .clone()
-                } else {
-                    // 生成器兜底后不应 None——None = 生成器实现缺陷 → fail-stop(同 ②)。
-                    provider.get(key).unwrap_or_else(|| {
-                        panic!("provider.get 返回 None(生成器实现缺陷,fail-stop):{key:?}")
-                    })
-                };
-            counters.chunks_loaded += 1;
-            chunks.push((pos, chunk));
-        }
-        // 回执:接收端亡(连接已断)= 请求作废,结果弃(数据源只读,无泄漏)。
-        let _ = reply.send(chunks);
-    }
+        // REQ-014 M01 F3:活跃热块优先读 session,未加载走 provider 兜底。
+        let shard = types::ShardId::new(types::WorldId(0), types::DimensionId(0), pos.shard_of());
+        let chunk = if session.shard_ids().contains(&shard) && session.is_chunk_loaded(shard, pos) {
+            counters.chunks_loaded_hot += 1;
+            session
+                .voxel_chunk(shard, pos)
+                .expect("is_chunk_loaded 蕴含 voxel_chunk Some")
+                .clone()
+        } else {
+            // 生成器兜底后不应 None——None = 生成器实现缺陷 → fail-stop(同 ②)。
+            provider.get(key).unwrap_or_else(|| {
+                panic!("provider.get 返回 None(生成器实现缺陷,fail-stop):{key:?}")
+            })
+        };
+        counters.chunks_loaded += 1;
+        chunk
+    });
 }
 
 /// 位置 → 所在分片(与 `Session::move_observer` 的 dest 换算同口径:
@@ -11087,5 +11148,358 @@ mod tests {
             seen_agents.iter().any(|&id| id != net_id),
             "启动狗 EntityId 必须不同于网络胶囊 {net_id:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // REQ-014 M05b 测试(T4 压缩协商与 ACM8 / T5 PendingStreams 纯单测 / T6 跨拍预算)
+    // -----------------------------------------------------------------------
+
+    /// REQ-014 M05b T4:全链路区块 LZ4 压缩协商(`SetAgentStream { lod: true }`)、
+    /// ACM8 未协商连接回退与关闭压缩后恢复未压缩下发。
+    #[tokio::test(start_paused = true)]
+    async fn m05b_t4_chunk_compression_negotiation_and_acm8() {
+        let config = observe_config();
+        let (args, tx, _hub, addr, _checkpoints) = observe_harness(config).await;
+        let driver = tokio::spawn(run(args));
+
+        let mut a = MiniClient::connect(addr).await.expect("A 连入");
+        let _id_a = join_player(&mut a, 1).await;
+        let mut b = MiniClient::connect(addr).await.expect("B 连入");
+        let _id_b = join_player(&mut b, 1).await;
+
+        a.send(&C2S::SetAgentStream { lod: true })
+            .await
+            .expect("A SetAgentStream(true)");
+        a.send(&C2S::MoveObserver {
+            position: Vec3::new(8.0, -58.0, 8.0),
+        })
+        .await
+        .expect("A MoveObserver");
+        b.send(&C2S::MoveObserver {
+            position: Vec3::new(8.0, -58.0, 8.0),
+        })
+        .await
+        .expect("B MoveObserver");
+
+        // 在虚拟时钟到达首个 100ms 泵前让 TCP 读循环消费 SetAgentStream(true) 与 MoveObserver。
+        let _ = m04b1_drain_ready(&mut a).await;
+        let _ = m04b1_drain_ready(&mut b).await;
+
+        let mut a_compressed: BTreeMap<types::ChunkPos, voxel::Chunk> = BTreeMap::new();
+        let mut a_compressed_frames = 0usize;
+        let mut a_raw_frames = 0usize;
+        let mut b_raw: BTreeMap<types::ChunkPos, voxel::Chunk> = BTreeMap::new();
+        let mut b_raw_frames = 0usize;
+        let mut b_compressed_frames = 0usize;
+
+        for _ in 0..60 {
+            m04b1_step_one_tick().await;
+            for msg in m04b1_drain_ready(&mut a).await {
+                match msg {
+                    S2C::ChunkDataCompressed { pos, lz4 } => {
+                        a_compressed_frames += 1;
+                        assert!(
+                            lz4.len() < 2_000,
+                            "A 压缩块 {pos:?} 字节数应 < 2000,实得 {}",
+                            lz4.len()
+                        );
+                        let chunk = sim_api::proto::decompress_chunk_lz4(&lz4)
+                            .expect("A 压缩块必须合法解压");
+                        a_compressed.insert(pos, chunk);
+                    }
+                    S2C::ChunkData { .. } => {
+                        a_raw_frames += 1;
+                    }
+                    _ => {}
+                }
+            }
+            for msg in m04b1_drain_ready(&mut b).await {
+                match msg {
+                    S2C::ChunkData { pos, chunk } => {
+                        b_raw_frames += 1;
+                        b_raw.insert(pos, chunk);
+                    }
+                    S2C::ChunkDataCompressed { .. } => {
+                        b_compressed_frames += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if a_compressed.len() == 9 && b_raw.len() == 9 {
+                break;
+            }
+        }
+
+        assert_eq!(a_compressed_frames, 9, "A 应收到 9 条 ChunkDataCompressed");
+        assert_eq!(a_raw_frames, 0, "A 不应收到未压缩 ChunkData");
+        assert_eq!(b_raw_frames, 9, "B(ACM8) 应收到 9 条未压缩 ChunkData");
+        assert_eq!(
+            b_compressed_frames, 0,
+            "B(ACM8) 不应收到 ChunkDataCompressed"
+        );
+        assert_eq!(a_compressed.len(), 9);
+        assert_eq!(b_raw.len(), 9);
+        assert_eq!(
+            a_compressed, b_raw,
+            "A 解压后的 9 块与 B 原始 9 块必须逐格完全相等"
+        );
+
+        // 关闭测试:A 发 SetAgentStream { lod: false } + 远移,后续新块必须切回未压缩 ChunkData。
+        a.send(&C2S::SetAgentStream { lod: false })
+            .await
+            .expect("A SetAgentStream(false)");
+        a.send(&C2S::MoveObserver {
+            position: Vec3::new(160.0, -58.0, 8.0),
+        })
+        .await
+        .expect("A 远移 MoveObserver");
+        let _ = m04b1_drain_ready(&mut a).await;
+
+        let mut a_raw_after_disable = 0usize;
+        let mut a_compressed_after_disable = 0usize;
+        for _ in 0..40 {
+            m04b1_step_one_tick().await;
+            for msg in m04b1_drain_ready(&mut a).await {
+                match msg {
+                    S2C::ChunkData { .. } => a_raw_after_disable += 1,
+                    S2C::ChunkDataCompressed { .. } => a_compressed_after_disable += 1,
+                    _ => {}
+                }
+            }
+            if a_raw_after_disable >= 1 {
+                break;
+            }
+        }
+        assert!(
+            a_raw_after_disable >= 1,
+            "关闭 lod 后 A 必须收到未压缩 ChunkData(实得 {a_raw_after_disable})"
+        );
+        assert_eq!(
+            a_compressed_after_disable, 0,
+            "关闭 lod 后不应再收到 ChunkDataCompressed"
+        );
+
+        tx.send(DriverCommand::Shutdown).await.expect("关机注入");
+        let _ = driver.await.expect("驱动不 panic");
+    }
+
+    /// REQ-014 M05b T5:`PendingStreams::drain_budgeted` FIFO + 跨拍续读 + 断连/空载零浪费纯单测。
+    #[test]
+    fn m05b_t5_pending_streams_budget_pure() {
+        assert_eq!(STREAM_CHUNKS_BUDGET_PER_TICK, 16);
+        let mut pending = PendingStreams::default();
+
+        let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+        pending.push(DriverCommand::StreamChunks {
+            load: (0..10).map(|x| types::ChunkPos::new(x, 0)).collect(),
+            unload: vec![],
+            reply: tx1,
+        });
+        let (tx_dead, rx_dead) = tokio::sync::oneshot::channel();
+        pending.push(DriverCommand::StreamChunks {
+            load: (100..108).map(|x| types::ChunkPos::new(x, 0)).collect(),
+            unload: vec![],
+            reply: tx_dead,
+        });
+        drop(rx_dead);
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        pending.push(DriverCommand::StreamChunks {
+            load: (10..20).map(|x| types::ChunkPos::new(x, 0)).collect(),
+            unload: vec![],
+            reply: tx2,
+        });
+        let (tx_empty, mut rx_empty) = tokio::sync::oneshot::channel();
+        pending.push(DriverCommand::StreamChunks {
+            load: vec![],
+            unload: vec![],
+            reply: tx_empty,
+        });
+        let (tx3, mut rx3) = tokio::sync::oneshot::channel();
+        pending.push(DriverCommand::StreamChunks {
+            load: (20..30).map(|x| types::ChunkPos::new(x, 0)).collect(),
+            unload: vec![],
+            reply: tx3,
+        });
+
+        let mut fetched: Vec<types::ChunkPos> = Vec::new();
+
+        // Tick 1:读 16 块(req1 10 块 + 跳过 req_dead + req2 前 6 块)。
+        let used1 = pending.drain_budgeted(STREAM_CHUNKS_BUDGET_PER_TICK, |pos| {
+            fetched.push(pos);
+            voxel::Chunk::air()
+        });
+        assert_eq!(used1, 16);
+        let expected_tick1: Vec<types::ChunkPos> =
+            (0..16).map(|x| types::ChunkPos::new(x, 0)).collect();
+        assert_eq!(fetched, expected_tick1, "Tick 1 恰读 x=0..16,不含 req_dead");
+        let got1 = rx1.try_recv().expect("Tick 1 必须完成 req1");
+        assert_eq!(
+            got1.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            (0..10)
+                .map(|x| types::ChunkPos::new(x, 0))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            matches!(
+                rx2.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "Tick 1 后 req2 尚未完成"
+        );
+        assert!(!pending.is_idle());
+
+        // Tick 2:续读 req2 后 4 块 + req_empty 空回执 + req3 10 块 = 14 块。
+        let used2 = pending.drain_budgeted(STREAM_CHUNKS_BUDGET_PER_TICK, |pos| {
+            fetched.push(pos);
+            voxel::Chunk::air()
+        });
+        assert_eq!(used2, 14);
+        assert_eq!(fetched.len(), 30);
+        let got2 = rx2.try_recv().expect("Tick 2 必须完成 req2");
+        assert_eq!(
+            got2.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            (10..20)
+                .map(|x| types::ChunkPos::new(x, 0))
+                .collect::<Vec<_>>()
+        );
+        let got_empty = rx_empty.try_recv().expect("Tick 2 必须回执 req_empty");
+        assert!(got_empty.is_empty());
+        let got3 = rx3.try_recv().expect("Tick 2 必须完成 req3");
+        assert_eq!(
+            got3.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            (20..30)
+                .map(|x| types::ChunkPos::new(x, 0))
+                .collect::<Vec<_>>()
+        );
+        assert!(pending.is_idle());
+
+        // 跨拍断连零浪费:req_abort 25 块 → Tick 3 读 16 块 → drop(rx_abort) → Tick 4 读 0 块。
+        let (tx_abort, rx_abort) = tokio::sync::oneshot::channel();
+        pending.push(DriverCommand::StreamChunks {
+            load: (200..225).map(|x| types::ChunkPos::new(x, 0)).collect(),
+            unload: vec![],
+            reply: tx_abort,
+        });
+        let used3 = pending.drain_budgeted(STREAM_CHUNKS_BUDGET_PER_TICK, |pos| {
+            fetched.push(pos);
+            voxel::Chunk::air()
+        });
+        assert_eq!(used3, 16);
+        assert!(!pending.is_idle());
+        drop(rx_abort);
+        let before_tick4 = fetched.len();
+        let used4 = pending.drain_budgeted(STREAM_CHUNKS_BUDGET_PER_TICK, |pos| {
+            fetched.push(pos);
+            voxel::Chunk::air()
+        });
+        assert_eq!(used4, 0);
+        assert_eq!(fetched.len(), before_tick4, "断连后不得再调用 fetch");
+        assert!(pending.is_idle());
+    }
+
+    /// REQ-014 M05b T6:真 `driver` 跨拍 `StreamChunks` 配额截断(24 块拆两拍:16 + 8)。
+    #[tokio::test(start_paused = true)]
+    async fn m05b_t6_driver_stream_chunks_cross_tick_budget() {
+        let tmp = tempfile::TempDir::new().expect("TempDir");
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            bodies_dir: tmp.path().join("bodies"),
+            policies_dir: tmp.path().join("policies"),
+            checkpoint_interval_ticks: 600,
+            ..Config::default()
+        };
+        let (session, log, store, _resume_from, spawn_next_seq, resume) =
+            bootstrap(&config, || Box::new(SimpleRegistry::builtin())).expect("bootstrap 成功");
+        let (provider, new_sim, bodies) = wire_provider_and_new_sim(config.clone(), &store, || {
+            Box::new(SimpleRegistry::builtin())
+        })
+        .expect("wire_provider_and_new_sim 成功");
+
+        let req1_positions: Vec<types::ChunkPos> =
+            (0..12).map(|x| types::ChunkPos::new(x, 0)).collect();
+        let req2_positions: Vec<types::ChunkPos> =
+            (12..24).map(|x| types::ChunkPos::new(x, 0)).collect();
+        let expected_req2: Vec<(types::ChunkPos, voxel::Chunk)> = req2_positions
+            .iter()
+            .map(|&pos| {
+                let key = ChunkKey {
+                    world: types::WorldId(0),
+                    dim: types::DimensionId(0),
+                    pos,
+                };
+                (pos, provider.get(key).expect("req2 块 provider 生成值"))
+            })
+            .collect();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let driver = tokio::spawn(run(DriverArgs {
+            config,
+            session,
+            store,
+            log,
+            commands: rx,
+            listen_ctrl_c: false,
+            provider,
+            new_sim,
+            observe: None,
+            spawn_next_seq,
+            bodies,
+            resume,
+        }));
+
+        let (reply1_tx, mut reply1_rx) = tokio::sync::oneshot::channel();
+        let (reply2_tx, mut reply2_rx) = tokio::sync::oneshot::channel();
+        tx.send(DriverCommand::StreamChunks {
+            load: req1_positions.clone(),
+            unload: vec![],
+            reply: reply1_tx,
+        })
+        .await
+        .expect("req1 注入成功");
+        tx.send(DriverCommand::StreamChunks {
+            load: req2_positions.clone(),
+            unload: vec![],
+            reply: reply2_tx,
+        })
+        .await
+        .expect("req2 注入成功");
+
+        // 在推进首拍前让驱动接收两条 StreamChunks 进入 pending_streams。
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+
+        // 第 1 拍:配额 16 → req1(12) 完成,req2 仅读 4 块尚未回执。
+        advance_ticks(1).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let got1 = reply1_rx.try_recv().expect("第 1 拍后 req1 必须完成");
+        assert_eq!(got1.len(), 12);
+        assert_eq!(
+            got1.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            req1_positions
+        );
+        assert!(
+            matches!(
+                reply2_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "第 1 拍被 16 块预算截断,req2 此时不得完成"
+        );
+
+        // 第 2 拍:续读 req2 余下 8 块并回执,逐格等于 provider.get。
+        advance_ticks(1).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let got2 = reply2_rx.try_recv().expect("第 2 拍后 req2 必须完成");
+        assert_eq!(
+            got2, expected_req2,
+            "req2 12 块必须保序且与 provider.get 逐格相等"
+        );
+
+        tx.send(DriverCommand::Shutdown).await.expect("关机注入");
+        let _ = driver.await.expect("驱动不 panic");
     }
 }

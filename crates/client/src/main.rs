@@ -1591,6 +1591,11 @@ fn drain_transport_system(
             S2C::ChunkData { pos, chunk } => {
                 world_res.mirror.insert_chunk(pos, chunk);
             }
+            S2C::ChunkDataCompressed { pos, lz4 } => {
+                if let Some(chunk) = sim_api::proto::decompress_chunk_lz4(&lz4) {
+                    world_res.mirror.insert_chunk(pos, chunk);
+                }
+            }
             S2C::BlockUpdates { updates } => {
                 world_res.mirror.apply_updates(&updates);
                 record_edit_frames(
@@ -3988,5 +3993,43 @@ half = [1.0, 1.0, 1.0]
         assert_eq!(parsed.world_dir, None);
         assert_eq!(parsed.view_distance, Some(6));
         assert!(matches!(parsed.mode, RunMode::Interactive));
+    }
+
+    /// REQ-014 M05b T8:`drain_transport_system` 透明消费合法 `ChunkDataCompressed`,忽略损坏载荷不 panic。
+    #[test]
+    fn m05b_t8_client_drain_chunk_data_compressed() {
+        let mut app = headless_app(ChunkMirror::new(), false, false);
+        let (fake_transport, inbound) = FakeTransport::new();
+        app.insert_resource(TransportRes::new(fake_transport))
+            .insert_resource(ServerTickRes::default())
+            .add_systems(Update, drain_transport_system);
+
+        let mut c = Chunk::air();
+        c.set(0, 4, 0, STONE);
+        let valid_lz4 = sim_api::proto::compress_chunk_lz4(&c);
+        {
+            let mut q = inbound.lock().expect("inbound lock");
+            q.push(S2C::ChunkDataCompressed {
+                pos: ChunkPos::new(0, 0),
+                lz4: valid_lz4,
+            });
+            q.push(S2C::ChunkDataCompressed {
+                pos: ChunkPos::new(9, 9),
+                lz4: vec![0xFF; 8],
+            });
+        }
+
+        app.update();
+
+        let wr = app.world().resource::<WorldRenderRes>();
+        assert_eq!(
+            wr.mirror.block(BlockPos::new(0, -60, 0)),
+            Some(STONE),
+            "合法 ChunkDataCompressed 必须解压写入 mirror"
+        );
+        assert!(
+            wr.mirror.chunk_arc(ChunkPos::new(9, 9)).is_none(),
+            "损坏 ChunkDataCompressed 必须忽略且不插入"
+        );
     }
 }

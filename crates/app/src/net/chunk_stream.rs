@@ -234,6 +234,7 @@ pub(crate) async fn run_pump(
     up_tx: tokio::sync::mpsc::Sender<super::NetUp>,
     mut outbound: super::WorldWriter,
     player: messaging::InputSource,
+    compress_chunks: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     // StreamChunks 请求通道(泵 → 驱动上行):= 连接的 NetUp 通道(有界),
     // 泵永不无界积压(差分每轮重算,拒绝 = 本轮丢给下一轮 latest-wins,无害)。
@@ -289,13 +290,22 @@ pub(crate) async fn run_pump(
                         guard.rollback_load(&diff.to_load);
                         break;
                     }
-                    // 回执:Ok = 驱动已取数(逐个入 World 队列,ChunkData);
+                    // 回执:Ok = 驱动已取数(按连接能力在网络 runtime 侧压缩或发原 ChunkData);
                     // Err = 驱动关停 → 连接终止(泵收口)。
                     match reply_rx.await {
                         Ok(chunks) => {
+                            let compress =
+                                compress_chunks.load(std::sync::atomic::Ordering::Acquire);
                             for (pos, chunk) in chunks {
-                                outbound
-                                    .push_world(super::S2C::ChunkData { pos, chunk });
+                                let msg = if compress {
+                                    super::S2C::ChunkDataCompressed {
+                                        pos,
+                                        lz4: sim_api::proto::compress_chunk_lz4(&chunk),
+                                    }
+                                } else {
+                                    super::S2C::ChunkData { pos, chunk }
+                                };
+                                outbound.push_world(msg);
                             }
                         }
                         Err(_dropped) => return, // 驱动关停 → 连接终止

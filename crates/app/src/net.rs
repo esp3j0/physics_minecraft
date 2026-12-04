@@ -437,7 +437,7 @@ fn route_priority(msg: &S2C) -> OutboundPriority {
         | S2C::AgentStatesLite { .. }
         | S2C::DebugStats { .. }
         | S2C::PerfStats { .. } => OutboundPriority::P2,
-        S2C::ChunkData { .. } => OutboundPriority::P3,
+        S2C::ChunkData { .. } | S2C::ChunkDataCompressed { .. } => OutboundPriority::P3,
     }
 }
 
@@ -1252,6 +1252,8 @@ pub(crate) struct StreamLink {
     pub shutdown: tokio::sync::broadcast::Sender<()>,
     /// 泵任务句柄(显式 abort 兜底用)。
     pub task: tokio::task::JoinHandle<()>,
+    /// 是否经 `C2S::SetAgentStream { lod: true }` 协商启用 LZ4 区块压缩(默认 `false` 保 ACM8)。
+    pub compress_chunks: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StreamLink {
@@ -1267,6 +1269,7 @@ impl StreamLink {
         player: InputSource,
     ) -> Self {
         let (shutdown, shutdown_rx) = broadcast::channel::<()>(1);
+        let compress_chunks = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task = tokio::spawn(chunk_stream::run_pump(
             state.clone(),
             cfg,
@@ -1274,11 +1277,13 @@ impl StreamLink {
             up_tx,
             outbound,
             player,
+            compress_chunks.clone(),
         ));
         Self {
             state,
             shutdown,
             task,
+            compress_chunks,
         }
     }
 }
@@ -1628,6 +1633,10 @@ async fn handle_frame(
             Flow::Continue
         }
         TranslateOutcome::SetAgentStream(lod) => {
+            if let Some(link) = stream_link.as_ref() {
+                link.compress_chunks
+                    .store(lod, std::sync::atomic::Ordering::Release);
+            }
             let _ = up_tx.send(NetUp::AgentStream { player, lod }).await;
             hub.notify_uplink();
             Flow::Continue
@@ -4484,5 +4493,41 @@ pub(crate) mod tests {
         assert!(err.is_err(), "对端已关应返回写错误");
         assert_eq!(counters.wire_bytes.load(Relaxed), total_expected);
         assert_eq!(counters.frames.load(Relaxed), 2);
+    }
+
+    /// REQ-014 M05b T3:`S2C::ChunkDataCompressed` 归入 P3 队列与 512 容量满丢最旧语义。
+    #[test]
+    fn m05b_t3_chunk_data_compressed_p3_priority_and_capacity() {
+        assert_eq!(
+            route_priority(&S2C::ChunkDataCompressed {
+                pos: types::ChunkPos::new(0, 0),
+                lz4: vec![1, 2, 3],
+            }),
+            OutboundPriority::P3
+        );
+        let mut outbound = Outbound::new();
+        for x in 0..512 {
+            assert_eq!(
+                outbound.push_world(S2C::ChunkDataCompressed {
+                    pos: types::ChunkPos::new(x, 0),
+                    lz4: vec![1, 2, 3],
+                }),
+                EnqueueResult::Enqueued
+            );
+        }
+        assert_eq!(
+            outbound.push_world(S2C::ChunkDataCompressed {
+                pos: types::ChunkPos::new(512, 0),
+                lz4: vec![1, 2, 3],
+            }),
+            EnqueueResult::DroppedOldest
+        );
+        assert_eq!(outbound.world_dropped(), 1);
+        match outbound.try_pop() {
+            Some(S2C::ChunkDataCompressed { pos, .. }) => {
+                assert_eq!(pos, types::ChunkPos::new(1, 0), "队首 pos 应为 (1, 0)");
+            }
+            other => panic!("队首应为 ChunkDataCompressed(1, 0),实为 {other:?}"),
+        }
     }
 }

@@ -124,7 +124,14 @@ pub fn classify_frame(s2c: &S2C) -> &'static str {
             (1, false) => "compact_l1_incr",
             _ => "compact_other",
         },
+        S2C::ChunkDataCompressed { .. } => "chunk_data_compressed",
     }
+}
+
+/// 计算 `SpawnAgent`/`Possess` 重试间隔(ms):基础 300ms + `2 * rtt_ms`(饱和运算),
+/// 避免弱网(`rtt >= 30ms`)下首条 `SpawnAgent` 回执尚未抵达即重发产生孤儿胶囊。
+pub fn spawn_retry_interval_ms(rtt_ms: u64) -> u64 {
+    rtt_ms.saturating_mul(2).saturating_add(300)
 }
 
 /// 单帧型累计统计(帧数、满帧字节数、逐秒字节桶)。
@@ -890,6 +897,7 @@ async fn run_client_task(
     connect_addr: SocketAddr,
     layout_pos: Vec3,
     quad_hash: Option<BodyHash>,
+    retry_interval_ms: u64,
     global_max_tick: Arc<AtomicU64>,
     welcome_tx: mpsc::UnboundedSender<(usize, InputSource)>,
     mut stop_rx: watch::Receiver<bool>,
@@ -955,8 +963,9 @@ async fn run_client_task(
     #[allow(clippy::disallowed_methods)]
     let start_instant = Instant::now();
     let mut sec_buckets: Vec<u64> = Vec::new();
-    let mut retry_ticker = tokio::time::interval(Duration::from_millis(50));
+    let mut retry_ticker = tokio::time::interval(Duration::from_millis(retry_interval_ms));
     retry_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    retry_ticker.tick().await;
     let mut keepalive_ticker = tokio::time::interval(Duration::from_secs(2));
     keepalive_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     keepalive_ticker.tick().await;
@@ -1120,18 +1129,20 @@ async fn run_client_task(
                                         welcome_tick = tick.0;
                                         player_id = Some(pid);
                                         let _ = welcome_tx.send((client_index, pid));
-                                        // 立即发首轮胶囊生成请求(后续若 chunk 未就绪由 50ms 定时器重试)。
+                                        // 立即发首轮胶囊生成请求(后续若 chunk 未就绪由 retry_ticker 定时重试)。
                                         let _ = w.write_all(&encode_c2s_frame(&C2S::SpawnAgent {
                                             body: "capsule".to_string(),
                                             position: capsule_pos,
                                             yaw: 0.0,
                                         })).await;
+                                        retry_ticker.reset();
                                     }
                                 }
                                 S2C::Spawned { entity } => {
                                     if self_entity.is_none() {
                                         self_entity = Some(entity);
                                         let _ = w.write_all(&encode_c2s_frame(&C2S::Possess { entity })).await;
+                                        retry_ticker.reset();
                                     }
                                 }
                                 S2C::Possessed { entity } => {
@@ -1358,6 +1369,7 @@ pub fn run_load(cfg: LoadConfig) -> LoadReport {
                 connect_addr,
                 pos,
                 quad_hash,
+                spawn_retry_interval_ms(cfg.rtt_ms),
                 global_max_tick.clone(),
                 welcome_tx.clone(),
                 stop_rx.clone(),

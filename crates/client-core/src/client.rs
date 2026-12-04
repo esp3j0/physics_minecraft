@@ -251,6 +251,9 @@ pub fn s2c_to_event(s2c: S2C) -> Option<ViewEvent> {
     match s2c {
         S2C::Welcome { player_id, tick } => Some(ViewEvent::Welcome { player_id, tick }),
         S2C::ChunkData { pos, chunk } => Some(ViewEvent::Chunk { pos, chunk }),
+        S2C::ChunkDataCompressed { pos, lz4 } => {
+            sim_api::proto::decompress_chunk_lz4(&lz4).map(|chunk| ViewEvent::Chunk { pos, chunk })
+        }
         S2C::ChunkUnload { pos } => Some(ViewEvent::ChunkGone { pos }),
         S2C::EntityStates {
             tick,
@@ -1077,5 +1080,25 @@ mod tests {
         let goodbye = encode_c2s_frame(&C2S::Goodbye);
         let goodbye_count = all_writes.iter().filter(|w| **w == goodbye).count();
         assert_eq!(goodbye_count, 1, "收尾 Goodbye 帧应恰 1 条");
+    }
+
+    /// REQ-014 M05b T7:`s2c_to_event` 透明解压 `ChunkDataCompressed`,非法/炸弹载荷返回 `None`。
+    #[test]
+    fn m05b_t7_s2c_to_event_chunk_compressed() {
+        let pos = ChunkPos::new(-2, 5);
+        let mut c = voxel::Chunk::air();
+        c.set(2, 5, 7, types::BlockId(1));
+        let lz4 = sim_api::proto::compress_chunk_lz4(&c);
+        assert_eq!(
+            s2c_to_event(S2C::ChunkDataCompressed { pos, lz4 }),
+            Some(ViewEvent::Chunk { pos, chunk: c })
+        );
+        assert_eq!(
+            s2c_to_event(S2C::ChunkDataCompressed {
+                pos,
+                lz4: vec![0xFF; 8],
+            }),
+            None
+        );
     }
 }

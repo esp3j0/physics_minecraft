@@ -210,6 +210,13 @@ pub enum S2C {
         removed: Vec<EntityId>,
         full: bool,
     },
+    /// LZ4 压缩区块数据(REQ-014 §5 / M05b;判别值 18):
+    /// `lz4` 为 [`compress_chunk_lz4`] 产物(4B LE 原始字节长前缀 + LZ4 块载荷)。
+    /// 仅发给经 `C2S::SetAgentStream { lod: true }` 协商的连接;未协商连接保持 [`S2C::ChunkData`]。
+    ChunkDataCompressed {
+        pos: ChunkPos,
+        lz4: Vec<u8>,
+    },
 }
 
 /// 调试遥测累计计数(REQ-011 §3.5.2;W03):sim-api 内定义的协议结构,
@@ -291,6 +298,40 @@ pub struct LiteAgentPose {
 /// 单帧字节上限(REQ-003 §4.1;超限断连)。
 pub const FRAME_MAX: usize = 2 * 1024 * 1024;
 
+/// 单个 `Chunk` 解压后的最大允许 bincode 字节数(512 KiB;防恶意长度前缀 OOM 炸弹)。
+pub const CHUNK_UNCOMPRESSED_MAX: usize = 512 * 1024;
+
+/// 压缩区块为带 4B LE 原始字节长前缀的 LZ4 块(纯函数,REQ-014 M05b)。
+/// 原始载荷 = `bincode::serde::encode_to_vec(chunk, bincode::config::standard())`。
+pub fn compress_chunk_lz4(chunk: &Chunk) -> Vec<u8> {
+    let raw = bincode::serde::encode_to_vec(chunk, bincode::config::standard())
+        .expect("Chunk 编码不可能失败(fail-stop)");
+    lz4_flex::compress_prepend_size(&raw)
+}
+
+/// 解压 [`compress_chunk_lz4`] 产物并反序列化为 `Chunk`(纯函数,不 panic):
+/// 长度 < 4B、声明原始长 > [`CHUNK_UNCOMPRESSED_MAX`]、LZ4 解压失败、
+/// 解压长度与声明不符、bincode 解码失败或存在尾随字节 → 返回 `None`。
+pub fn decompress_chunk_lz4(lz4: &[u8]) -> Option<Chunk> {
+    if lz4.len() < 4 {
+        return None;
+    }
+    let declared = u32::from_le_bytes([lz4[0], lz4[1], lz4[2], lz4[3]]) as usize;
+    if declared > CHUNK_UNCOMPRESSED_MAX {
+        return None;
+    }
+    let raw = lz4_flex::decompress(&lz4[4..], declared).ok()?;
+    if raw.len() != declared {
+        return None;
+    }
+    let (chunk, consumed): (Chunk, usize) =
+        bincode::serde::decode_from_slice(&raw, bincode::config::standard()).ok()?;
+    if consumed != raw.len() {
+        return None;
+    }
+    Some(chunk)
+}
+
 /// 帧编码(纯函数):4B LE 长度前缀 + bincode(standard)载荷。
 /// 载荷全字段可序列化,编码不可能失败 → fail-stop;超限帧不在此拒绝
 /// (判定属解码侧与连接层读循环:长度 > [`FRAME_MAX`] → 断连,任务 01 细则 2)。
@@ -360,6 +401,7 @@ mod tests {
     fn s2c_all_variants() -> Vec<S2C> {
         let mut chunk = Chunk::air();
         chunk.set(1, 2, 3, BlockId(1));
+        let lz4 = compress_chunk_lz4(&chunk);
         vec![
             S2C::Welcome {
                 player_id: InputSource(1),
@@ -437,6 +479,10 @@ mod tests {
                 }],
                 removed: Vec::new(),
                 full: true,
+            },
+            S2C::ChunkDataCompressed {
+                pos: ChunkPos::new(-3, 7),
+                lz4,
             },
         ]
     }
@@ -1027,5 +1073,67 @@ mod tests {
             policy_max_us: 2_500,
         };
         assert_eq!(encode_frame(&perf)[4], 14, "PerfStats 判别值仍 = 14");
+    }
+
+    /// REQ-014 M05b T1:`S2C::ChunkDataCompressed` 判别值 = 18 与 LZ4 往返。
+    #[test]
+    fn m05b_t1_chunk_data_compressed_discriminant_and_roundtrip() {
+        let lz4_air = compress_chunk_lz4(&Chunk::air());
+        assert_eq!(
+            &lz4_air[0..4],
+            &[0x05, 0x80, 0x01, 0x00],
+            "空气块原始 bincode 长度 = 5 + 98_304 = 98_309 = 0x0001_8005 LE"
+        );
+        assert!(
+            lz4_air.len() < 1_000,
+            "空气块 LZ4 压缩后应 < 1000B,实得 {}",
+            lz4_air.len()
+        );
+        assert_eq!(decompress_chunk_lz4(&lz4_air), Some(Chunk::air()));
+
+        let mut c = Chunk::air();
+        c.set(1, 2, 3, BlockId(1));
+        c.set(15, 383, 15, BlockId(4));
+        let lz4_c = compress_chunk_lz4(&c);
+        let msg = S2C::ChunkDataCompressed {
+            pos: ChunkPos::new(-3, 7),
+            lz4: lz4_c.clone(),
+        };
+        let frame = encode_frame(&msg);
+        assert_eq!(frame[4], 18, "ChunkDataCompressed 判别值必须钉死为 18");
+        assert_eq!(decode_frame(&frame), Some(msg));
+        assert_eq!(decompress_chunk_lz4(&lz4_c), Some(c));
+    }
+
+    /// REQ-014 M05b T2:`decompress_chunk_lz4` 拒绝畸形载荷、超限长度炸弹与尾随字节。
+    #[test]
+    fn m05b_t2_decompress_chunk_lz4_rejects_malformed_and_bomb() {
+        assert_eq!(CHUNK_UNCOMPRESSED_MAX, 524_288);
+        assert_eq!(decompress_chunk_lz4(&[]), None);
+        assert_eq!(decompress_chunk_lz4(&[1, 2, 3]), None);
+        // 炸弹长度 524_289 = 0x0008_0001 LE
+        assert_eq!(
+            decompress_chunk_lz4(&[0x01, 0x00, 0x08, 0x00, 0, 0, 0, 0]),
+            None
+        );
+        // 极大长度
+        assert_eq!(
+            decompress_chunk_lz4(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]),
+            None
+        );
+        // 损坏 LZ4 载荷
+        assert_eq!(
+            decompress_chunk_lz4(&[0x05, 0x80, 0x01, 0x00, 0xFF, 0xFF, 0xFF]),
+            None
+        );
+        // 合法 LZ4 但非法 bincode
+        let bad_bincode = lz4_flex::compress_prepend_size(&[1, 2, 3, 4]);
+        assert_eq!(decompress_chunk_lz4(&bad_bincode), None);
+        // 合法 Chunk 末尾拼 1 字节垃圾后再压
+        let mut raw = bincode::serde::encode_to_vec(Chunk::air(), bincode::config::standard())
+            .expect("Chunk 编码");
+        raw.push(0xAA);
+        let trailing = lz4_flex::compress_prepend_size(&raw);
+        assert_eq!(decompress_chunk_lz4(&trailing), None);
     }
 }

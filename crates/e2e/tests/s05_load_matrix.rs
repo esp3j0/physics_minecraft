@@ -29,7 +29,7 @@ use load_matrix::{
     AGENT_SPAWN_Y, DogController, DogMotion, L2_EXTRA_DELAY_TICKS, Layout, Lcg, LoadConfig,
     TypeStat, accumulate_type, bucket_percentiles, build_dog_configs, classify_frame,
     l0_latency_ms, latency_percentiles, repo_assets_dir, sample_interp_frame, sample_tick_for_tier,
-    underrun_rate,
+    spawn_retry_interval_ms, underrun_rate,
 };
 use messaging::{InputSource, SimCommand};
 use sim_api::proto::{C2S, DebugCounters, S2C, decode_frame, encode_c2s_frame};
@@ -472,7 +472,7 @@ fn s05_t11_proxy_rtt_40ms_lower_bound() {
     );
 }
 
-/// M05-2a T13:覆盖 S2C 全部 17 个非 Compact 变体 + Compact 4 分支(共 21 例)。
+/// M05-2a / M05b T13:覆盖 S2C 全部 18 个非 Compact 变体 + Compact 4 分支(共 22 例)。
 #[test]
 fn s05_t13_classify_frame_all_variants() {
     let eid = EntityId::from_parts(0, 1);
@@ -617,8 +617,15 @@ fn s05_t13_classify_frame_all_variants() {
             },
             "compact_other",
         ),
+        (
+            S2C::ChunkDataCompressed {
+                pos: ChunkPos::new(0, 0),
+                lz4: vec![],
+            },
+            "chunk_data_compressed",
+        ),
     ];
-    assert_eq!(cases.len(), 21);
+    assert_eq!(cases.len(), 22);
     for (msg, expected) in &cases {
         assert_eq!(classify_frame(msg), *expected);
     }
@@ -952,8 +959,26 @@ fn s05_t19_integration_metrics_invariants() {
             "report.json 缺 l2_underrun_rate"
         );
         assert!(
-            jc["type_stats"]["chunk_data"]["sec_buckets"].is_array(),
-            "report.json type_stats[chunk_data].sec_buckets 必须为数组"
+            jc["type_stats"]["chunk_data_compressed"]["sec_buckets"].is_array(),
+            "report.json type_stats[chunk_data_compressed].sec_buckets 必须为数组"
+        );
+        assert_eq!(
+            c.type_stats.get("chunk_data_compressed").map(|s| s.frames),
+            Some(289),
+            "客户端 {} type_stats[chunk_data_compressed].frames 必须 == 289",
+            c.client_index
+        );
+        assert_eq!(
+            c.type_stats.get("chunk_data").map_or(0, |s| s.frames),
+            0,
+            "客户端 {} type_stats[chunk_data].frames 必须 == 0",
+            c.client_index
+        );
+        assert!(
+            c.type_stats["chunk_data_compressed"].bytes < 500_000,
+            "客户端 {} chunk_data_compressed 总字节({}) 必须 < 500_000",
+            c.client_index,
+            c.type_stats["chunk_data_compressed"].bytes
         );
     }
 
@@ -1078,4 +1103,44 @@ fn s05_t21_sample_interp_frame_tier_split_and_l2_delay() {
     assert_eq!(l1, snap(4, 2, 2, 1));
     assert_eq!(l2, snap(4, 1, 0, 1));
     assert_eq!(buf.stats(), snap(8, 3, 2, 2));
+}
+
+/// M05b T22:`spawn_retry_interval_ms` 纯函数手算期望 + 弱网单次生成与压缩区块全量锚。
+#[test]
+fn s05_t22_spawn_retry_interval_and_weak_net_single_spawn() {
+    assert_eq!(spawn_retry_interval_ms(0), 300);
+    assert_eq!(spawn_retry_interval_ms(40), 380);
+    assert_eq!(spawn_retry_interval_ms(100), 500);
+    assert_eq!(spawn_retry_interval_ms(u64::MAX), u64::MAX);
+
+    let out = tempfile::Builder::new()
+        .prefix("s05_t22_")
+        .tempdir()
+        .expect("tempdir");
+    let cfg = LoadConfig {
+        clients: 1,
+        layout: Layout::Cluster,
+        dogs: 0,
+        dog_controller: DogController::Policy,
+        dog_motion: DogMotion::All,
+        ticks: 120,
+        rtt_ms: 40,
+        jitter_ms: 10,
+        loss_pct: 0.0,
+        seed: 42,
+        out_dir: out.path().to_path_buf(),
+    };
+    let report = load_matrix::run_load(cfg);
+    assert_eq!(report.clients.len(), 1);
+    let c = &report.clients[0];
+    assert_eq!(
+        c.type_stats.get("spawned").map(|s| s.frames),
+        Some(1),
+        "弱网(rtt=40ms, jitter=10ms)下不得重复生胶囊(spawned.frames 必须 == 1)"
+    );
+    assert_eq!(
+        c.type_stats.get("chunk_data_compressed").map(|s| s.frames),
+        Some(289),
+        "弱网下应完整收到 289 块压缩区块"
+    );
 }

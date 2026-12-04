@@ -12,6 +12,7 @@ physics-sim = { path = "../physics-sim" }
 voxel = { path = "../voxel" }
 serde = { version = "1", features = ["derive"] }
 bincode = { version = "2", features = ["serde"] }
+lz4_flex = "0.11"
 thiserror = "2"
 
 [dev-dependencies]
