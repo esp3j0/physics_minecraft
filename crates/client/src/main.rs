@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use app::config::Config;
 use app::local::LocalConfig;
-use bevy::app::AppExit;
 use bevy::asset::{AssetEventSystems, RenderAssetUsages};
 use bevy::image::ImageSampler;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
@@ -49,8 +48,8 @@ use client_core::script::{
 };
 use client_core::texture::{SKY, atlas_image, fog_range};
 use client_core::tools::{
-    AgentHit, Hit, PICK_MAX_DIST, Target, ToolAction, ToolState, dig, hud_text, pick_agent,
-    pick_at_camera_with_dist, pick_target, place, select_material,
+    AgentHit, Hit, Material, PICK_MAX_DIST, Target, ToolAction, ToolState, dig, hud_text,
+    pick_agent, pick_at_camera_with_dist, pick_target, place, select_material,
 };
 use client_core::world::WorldState;
 use client_core::{
@@ -64,6 +63,8 @@ use types::{BlockPos, CHUNK_SIZE, ChunkPos, EntityId, WORLD_Y_MAX, WORLD_Y_MIN};
 
 /// 飞行相机移动速度(m/s,沿用 viewer `MOVE_SPEED`)。
 const MOVE_SPEED: f32 = 16.0;
+/// 飞行相机按住 Ctrl 时的加速倍率(按住 Ctrl 飞行速度 32.0 m/s)。
+const FLY_SPRINT_MULTIPLIER: f32 = 2.0;
 /// 鼠标视角灵敏度(rad/像素)。
 const LOOK_SENSITIVITY: f32 = 0.003;
 /// C01b-2 异步 meshing 每帧提交任务上限。
@@ -552,15 +553,32 @@ fn set_hud_visibility(world: &mut World, show: bool) {
     }
 }
 
-/// 将 Bevy 键盘快照映射为 `possess::Keys`(REQ-013 C02-1 §2.2 / MS20 锚点)。
+/// 将 Bevy 键盘快照映射为 `possess::Keys`(REQ-013 C02-1 §2.2 / C13:Ctrl 冲刺)。
 fn possess_keys_from_input(keys: &ButtonInput<KeyCode>) -> possess::Keys {
     possess::Keys {
         w: keys.pressed(KeyCode::KeyW),
         a: keys.pressed(KeyCode::KeyA),
         s: keys.pressed(KeyCode::KeyS),
         d: keys.pressed(KeyCode::KeyD),
-        shift: keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight),
+        shift: keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight),
         jump_down: keys.pressed(KeyCode::Space),
+    }
+}
+
+/// 滚轮切换快捷栏材料下标(`Dirt=0, Stone=1, Sand=2, Bedrock=3`;上滚前一格,下滚后一格)。
+fn cycle_material_index(current: Material, wheel_y: f32) -> usize {
+    let idx = match current {
+        Material::Dirt => 0,
+        Material::Stone => 1,
+        Material::Sand => 2,
+        Material::Bedrock => 3,
+    };
+    if wheel_y > 0.0 {
+        (idx + 3) % 4
+    } else if wheel_y < 0.0 {
+        (idx + 1) % 4
+    } else {
+        idx
     }
 }
 
@@ -591,6 +609,7 @@ struct FlyCamera {
     yaw: f32,
     pitch: f32,
     cursor_grabbed: bool,
+    regrabbed_this_frame: bool,
 }
 
 impl FlyCamera {
@@ -602,6 +621,7 @@ impl FlyCamera {
             yaw,
             pitch,
             cursor_grabbed: true,
+            regrabbed_this_frame: false,
         }
     }
 
@@ -997,41 +1017,51 @@ fn advance_frame_counter_system(
     fps_history.push_dt_ms(time.delta_secs_f64() * 1000.0);
 }
 
-/// 飞行相机控制(交互模式):鼠标转视角、WASD 水平移动、Shift/Ctrl 升降、M 切换鼠标锁定、Esc 退出。
-#[allow(clippy::too_many_arguments)]
+/// 飞行相机控制(交互模式):鼠标转视角、WASD 水平移动、Space/Shift 升降、Ctrl 加速、Esc 解锁、左键重锁、M 切换锁定。
 fn fly_camera_system(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mouse_motion: Res<AccumulatedMouseMotion>,
     possess_res: Res<PossessRes>,
-    mut exit_writer: MessageWriter<AppExit>,
     mut cursor_q: Query<&mut CursorOptions, With<PrimaryWindow>>,
     mut cam_q: Query<(&mut Transform, &mut FlyCamera)>,
 ) {
-    if keys.just_pressed(KeyCode::Escape) {
-        exit_writer.write(AppExit::Success);
-        return;
-    }
-
     let Ok((mut transform, mut fly)) = cam_q.single_mut() else {
         return;
     };
 
-    if keys.just_pressed(KeyCode::KeyM) {
-        fly.cursor_grabbed = !fly.cursor_grabbed;
-        if let Ok(mut cursor) = cursor_q.single_mut() {
-            cursor.visible = !fly.cursor_grabbed;
-            cursor.grab_mode = if fly.cursor_grabbed {
-                CursorGrabMode::Locked
-            } else {
-                CursorGrabMode::None
-            };
+    fly.regrabbed_this_frame = false;
+
+    let mut cursor_changed = false;
+    if keys.just_pressed(KeyCode::Escape) {
+        if fly.cursor_grabbed {
+            fly.cursor_grabbed = false;
+            cursor_changed = true;
         }
+    } else if keys.just_pressed(KeyCode::KeyM) {
+        fly.cursor_grabbed = !fly.cursor_grabbed;
+        cursor_changed = true;
+    } else if !fly.cursor_grabbed && mouse_buttons.just_pressed(MouseButton::Left) {
+        fly.cursor_grabbed = true;
+        fly.regrabbed_this_frame = true;
+        cursor_changed = true;
+    }
+
+    if cursor_changed && let Ok(mut cursor) = cursor_q.single_mut() {
+        cursor.visible = !fly.cursor_grabbed;
+        cursor.grab_mode = if fly.cursor_grabbed {
+            CursorGrabMode::Locked
+        } else {
+            CursorGrabMode::None
+        };
     }
 
     let delta = mouse_motion.delta;
-    if (fly.cursor_grabbed || mouse_buttons.pressed(MouseButton::Right)) && delta != Vec2::ZERO {
+    if ((fly.cursor_grabbed && !fly.regrabbed_this_frame)
+        || mouse_buttons.pressed(MouseButton::Right))
+        && delta != Vec2::ZERO
+    {
         fly.yaw += delta.x * LOOK_SENSITIVITY;
         fly.pitch = (fly.pitch - delta.y * LOOK_SENSITIVITY)
             .clamp(-89.0_f32.to_radians(), 89.0_f32.to_radians());
@@ -1054,16 +1084,22 @@ fn fly_camera_system(
         if keys.pressed(KeyCode::KeyA) {
             move_dir -= right;
         }
-        if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+        if keys.pressed(KeyCode::Space) {
             move_dir += Vec3::Y;
         }
-        if keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight) {
+        if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
             move_dir -= Vec3::Y;
         }
 
         let dt = time.delta_secs();
         if move_dir != Vec3::ZERO {
-            transform.translation += move_dir.normalize_or_zero() * MOVE_SPEED * dt;
+            let speed_mult =
+                if keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight) {
+                    FLY_SPRINT_MULTIPLIER
+                } else {
+                    1.0
+                };
+            transform.translation += move_dir.normalize_or_zero() * (MOVE_SPEED * speed_mult) * dt;
         }
     }
 
@@ -1171,8 +1207,8 @@ fn interact_system(
     }
 
     transport_res.with_mut(|transport| {
-        // 鼠标锁定时左右键挖掘/放置(同 viewer render.rs:1286)。
-        if fly.cursor_grabbed {
+        // 鼠标锁定时左右键挖掘/放置与滚轮选材/调距(重锁当帧不触发)。
+        if fly.cursor_grabbed && !fly.regrabbed_this_frame {
             if mouse_buttons.just_pressed(MouseButton::Left) {
                 let action = dig(tool_res.last_hit.as_ref());
                 for reason in
@@ -1194,8 +1230,13 @@ fn interact_system(
                     tool_res.push_notice(reason, now);
                 }
             }
-            if possess_res.possessed.is_some() && mouse_scroll.delta.y != 0.0 {
-                possess_res.state.adjust_camera_dist(mouse_scroll.delta.y);
+            if mouse_scroll.delta.y != 0.0 {
+                if possess_res.possessed.is_some() {
+                    possess_res.state.adjust_camera_dist(mouse_scroll.delta.y);
+                } else {
+                    let next = cycle_material_index(tool_res.state.material, mouse_scroll.delta.y);
+                    select_material(&mut tool_res.state, next);
+                }
             }
         }
 
@@ -2298,6 +2339,7 @@ fn screenshot_system(
 
 #[cfg(test)]
 mod tests {
+    use bevy::app::AppExit;
     use types::BlockId;
     use voxel::Chunk;
 
@@ -2697,8 +2739,8 @@ mod tests {
         assert_eq!(text.0.lines().count(), 5, "无 notices 时 HUD 恰 5 行");
     }
 
-    /// MS20(REQ-013 C02-1 §2.2):Bevy `KeyCode::KeyW` → `possess_keys_from_input` →
-    /// `intent_from_keys` 产出世界系水平前向速度,期望值取迁移 `possess` 测试已手算值。
+    /// MS20(REQ-013 C02-1 §2.2 / C13):Bevy 键盘输入 → `possess_keys_from_input` →
+    /// `intent_from_keys` 产出世界系水平速度,Ctrl 触发冲刺(5.6 m/s),Shift 不再冲刺(4.3 m/s)。
     #[test]
     fn ms20_possess_keys_w_matches_forward() {
         let mut input = ButtonInput::<KeyCode>::default();
@@ -2718,6 +2760,42 @@ mod tests {
                 "yaw {yaw_deg}°:W 单独按下实得 {got:?},期望 {expect:?}"
             );
         }
+
+        // W + ControlLeft → shift=true, yaw=0° 手算 (5.6, 0.0)。
+        let mut ctrl_left = ButtonInput::<KeyCode>::default();
+        ctrl_left.press(KeyCode::KeyW);
+        ctrl_left.press(KeyCode::ControlLeft);
+        let pkeys_cl = possess_keys_from_input(&ctrl_left);
+        assert!(pkeys_cl.shift, "W+ControlLeft 必须置 shift=true");
+        let got_cl = possess::intent_from_keys(&pkeys_cl, 0.0);
+        assert!(
+            (got_cl.0 - 5.6).abs() <= 1e-5 && got_cl.1.abs() <= 1e-5,
+            "W+ControlLeft yaw=0° 实得 {got_cl:?},期望 (5.6, 0.0)"
+        );
+
+        // W + ControlRight → shift=true, yaw=90° 手算 (0.0, 5.6)。
+        let mut ctrl_right = ButtonInput::<KeyCode>::default();
+        ctrl_right.press(KeyCode::KeyW);
+        ctrl_right.press(KeyCode::ControlRight);
+        let pkeys_cr = possess_keys_from_input(&ctrl_right);
+        assert!(pkeys_cr.shift, "W+ControlRight 必须置 shift=true");
+        let got_cr = possess::intent_from_keys(&pkeys_cr, 90.0);
+        assert!(
+            got_cr.0.abs() <= 1e-5 && (got_cr.1 - 5.6).abs() <= 1e-5,
+            "W+ControlRight yaw=90° 实得 {got_cr:?},期望 (0.0, 5.6)"
+        );
+
+        // W + ShiftLeft → shift=false, yaw=0° 手算 (4.3, 0.0)(钉死 Shift 不再冲刺)。
+        let mut shift_left = ButtonInput::<KeyCode>::default();
+        shift_left.press(KeyCode::KeyW);
+        shift_left.press(KeyCode::ShiftLeft);
+        let pkeys_sl = possess_keys_from_input(&shift_left);
+        assert!(!pkeys_sl.shift, "W+ShiftLeft 不得触发冲刺");
+        let got_sl = possess::intent_from_keys(&pkeys_sl, 0.0);
+        assert!(
+            (got_sl.0 - 4.3).abs() <= 1e-5 && got_sl.1.abs() <= 1e-5,
+            "W+ShiftLeft yaw=0° 实得 {got_sl:?},期望 (4.3, 0.0)"
+        );
     }
 
     /// MS16b(REQ-013 C02-1 R1 F3 / PM22 端到端靶点):无头端到端 `app::local::LocalHost::spawn` +
@@ -2960,6 +3038,7 @@ mod tests {
                 yaw: 0.0,
                 pitch: 0.0,
                 cursor_grabbed: true,
+                regrabbed_this_frame: false,
             },
         ));
 
@@ -3535,13 +3614,26 @@ mod tests {
         );
     }
 
-    /// MS23(REQ-013 C02-2 D4 / PM31 靶点):裸 App 调度 `fly_camera_system`,六例手算断言。
+    /// MS23(REQ-013 C02-2 D4 / C13):裸 App 调度 `fly_camera_system`,覆盖飞行、视角、Esc 解锁、升降/加速与左键重锁手算锚点。
     #[test]
     fn ms23_fly_camera_headless_six_cases() {
+        struct FlyCaseResult {
+            pos: Vec3,
+            yaw: f32,
+            pitch: f32,
+            cursor_grabbed: bool,
+            regrabbed_this_frame: bool,
+            cursor_visible: bool,
+            cursor_grab_mode: CursorGrabMode,
+            exits: usize,
+        }
+
         let run_case = |press_keys: &[KeyCode],
+                        press_mouse: &[MouseButton],
                         delta: Vec2,
-                        possessed: Option<EntityId>|
-         -> (Vec3, f32, f32, usize) {
+                        possessed: Option<EntityId>,
+                        initial_grabbed: bool|
+         -> FlyCaseResult {
             let mut app = App::new();
             app.add_message::<AppExit>();
             let mut time = Time::<()>::default();
@@ -3550,17 +3642,36 @@ mod tests {
             for &k in press_keys {
                 keys.press(k);
             }
+            let mut mouse = ButtonInput::<MouseButton>::default();
+            for &b in press_mouse {
+                mouse.press(b);
+            }
             let possess = PossessRes {
                 possessed,
                 ..PossessRes::default()
             };
             app.insert_resource(time)
                 .insert_resource(keys)
-                .insert_resource(ButtonInput::<MouseButton>::default())
+                .insert_resource(mouse)
                 .insert_resource(AccumulatedMouseMotion { delta })
                 .insert_resource(possess)
                 .add_systems(Update, fly_camera_system);
 
+            let win = app
+                .world_mut()
+                .spawn((
+                    PrimaryWindow,
+                    CursorOptions {
+                        visible: !initial_grabbed,
+                        grab_mode: if initial_grabbed {
+                            CursorGrabMode::Locked
+                        } else {
+                            CursorGrabMode::None
+                        },
+                        ..default()
+                    },
+                ))
+                .id();
             let cam = app
                 .world_mut()
                 .spawn((
@@ -3568,7 +3679,8 @@ mod tests {
                     FlyCamera {
                         yaw: 0.0,
                         pitch: 0.0,
-                        cursor_grabbed: true,
+                        cursor_grabbed: initial_grabbed,
+                        regrabbed_this_frame: false,
                     },
                 ))
                 .id();
@@ -3576,51 +3688,426 @@ mod tests {
 
             let tf = *app.world().get::<Transform>(cam).expect("Transform");
             let fly = app.world().get::<FlyCamera>(cam).expect("FlyCamera");
+            let cursor = app
+                .world()
+                .get::<CursorOptions>(win)
+                .expect("CursorOptions");
             let exits = app.world().resource::<Messages<AppExit>>().len();
-            (tf.translation, fly.yaw, fly.pitch, exits)
+            FlyCaseResult {
+                pos: tf.translation,
+                yaw: fly.yaw,
+                pitch: fly.pitch,
+                cursor_grabbed: fly.cursor_grabbed,
+                regrabbed_this_frame: fly.regrabbed_this_frame,
+                cursor_visible: cursor.visible,
+                cursor_grab_mode: cursor.grab_mode,
+                exits,
+            }
         };
 
         // a: W held → (8, 0, 0) (16 m/s × 0.5 s, yaw 0 前向 = +x)。
-        let (pos, _, _, _) = run_case(&[KeyCode::KeyW], Vec2::ZERO, None);
+        let res = run_case(&[KeyCode::KeyW], &[], Vec2::ZERO, None, true);
         assert!(
-            (pos - Vec3::new(8.0, 0.0, 0.0)).length() < 1e-5,
-            "MS23 a: 实得 {pos:?}"
+            (res.pos - Vec3::new(8.0, 0.0, 0.0)).length() < 1e-5,
+            "MS23 a: 实得 {:?}",
+            res.pos
         );
 
         // b: W+D held → (8/√2, 0, 8/√2), eps 1e-5;手算 5.656854249492380…,
         // f64 字面量转 f32 保精度并避 clippy::excessive_precision。
-        let (pos, _, _, _) = run_case(&[KeyCode::KeyW, KeyCode::KeyD], Vec2::ZERO, None);
+        let res = run_case(&[KeyCode::KeyW, KeyCode::KeyD], &[], Vec2::ZERO, None, true);
         assert!(
-            (pos.x - 5.656_854_249_492_38_f64 as f32).abs() < 1e-5
-                && pos.y.abs() < 1e-5
-                && (pos.z - 5.656_854_249_492_38_f64 as f32).abs() < 1e-5,
-            "MS23 b: 实得 {pos:?}"
+            (res.pos.x - 5.656_854_249_492_38_f64 as f32).abs() < 1e-5
+                && res.pos.y.abs() < 1e-5
+                && (res.pos.z - 5.656_854_249_492_38_f64 as f32).abs() < 1e-5,
+            "MS23 b: 实得 {:?}",
+            res.pos
         );
 
         // c: mouse delta (100, 50), grabbed → yaw == 0.3, pitch == -0.15, eps 1e-6。
-        let (_, yaw, pitch, _) = run_case(&[], Vec2::new(100.0, 50.0), None);
+        let res = run_case(&[], &[], Vec2::new(100.0, 50.0), None, true);
         assert!(
-            (yaw - 0.3).abs() < 1e-6 && (pitch - (-0.15)).abs() < 1e-6,
-            "MS23 c: 实得 yaw={yaw}, pitch={pitch}"
+            (res.yaw - 0.3).abs() < 1e-6 && (res.pitch - (-0.15)).abs() < 1e-6,
+            "MS23 c: 实得 yaw={}, pitch={}",
+            res.yaw,
+            res.pitch
         );
 
-        // d: PossessRes.possessed = Some(EntityId(1)) + W held → translation 不变 (0, 0, 0)。
-        let (pos, _, _, _) = run_case(
-            &[KeyCode::KeyW],
-            Vec2::ZERO,
-            Some(EntityId::from_parts(0, 1)),
-        );
-        assert_eq!(pos, Vec3::ZERO, "MS23 d: 附身时 WASD 不得平移飞行相机");
+        // d: PossessRes.possessed = Some(EntityId(1)) + W/Space/ShiftLeft → translation 不变 (0, 0, 0)。
+        let possessed = Some(EntityId::from_parts(0, 1));
+        for key in [KeyCode::KeyW, KeyCode::Space, KeyCode::ShiftLeft] {
+            let res = run_case(&[key], &[], Vec2::ZERO, possessed, true);
+            assert_eq!(
+                res.pos,
+                Vec3::ZERO,
+                "MS23 d: 附身时 {key:?} 不得平移飞行相机"
+            );
+        }
 
-        // e: just_pressed Escape → Messages<AppExit> 当帧消息数 == 1。
-        let (_, _, _, exits) = run_case(&[KeyCode::Escape], Vec2::ZERO, None);
-        assert_eq!(exits, 1, "MS23 e: Escape 必须发出 1 条 AppExit");
+        // e: just_pressed Escape(初态 cursor_grabbed = true)→ 解锁且不发 AppExit,CursorOptions 同步。
+        let res = run_case(&[KeyCode::Escape], &[], Vec2::ZERO, None, true);
+        assert!(!res.cursor_grabbed, "MS23 e: Escape 必须解除鼠标锁定");
+        assert_eq!(res.exits, 0, "MS23 e: Escape 不得发出 AppExit");
+        assert!(res.cursor_visible, "MS23 e: Escape 解锁后光标必须可见");
+        assert_eq!(
+            res.cursor_grab_mode,
+            CursorGrabMode::None,
+            "MS23 e: Escape 解锁后 grab_mode 必须为 None"
+        );
+        // 已解锁时再按 Escape 无动作(不退出、不重锁)。
+        let res_unlocked = run_case(&[KeyCode::Escape], &[], Vec2::ZERO, None, false);
+        assert!(!res_unlocked.cursor_grabbed);
+        assert_eq!(res_unlocked.exits, 0);
+        assert!(res_unlocked.cursor_visible);
+        assert_eq!(res_unlocked.cursor_grab_mode, CursorGrabMode::None);
 
         // f: mouse delta (0, -10000) → pitch == 1.55334303, eps 1e-6 (89° clamp 上界)。
-        let (_, _, pitch, _) = run_case(&[], Vec2::new(0.0, -10_000.0), None);
+        let res = run_case(&[], &[], Vec2::new(0.0, -10_000.0), None, true);
         assert!(
-            (pitch - 1.553_343).abs() < 1e-6,
-            "MS23 f: pitch 上界 clamp 实得 {pitch}"
+            (res.pitch - 1.553_343).abs() < 1e-6,
+            "MS23 f: pitch 上界 clamp 实得 {}",
+            res.pitch
+        );
+
+        // g: Space held → (0.0, 8.0, 0.0) (16 m/s × 0.5 s 上升)。
+        let res = run_case(&[KeyCode::Space], &[], Vec2::ZERO, None, true);
+        assert!(
+            (res.pos - Vec3::new(0.0, 8.0, 0.0)).length() < 1e-5,
+            "MS23 g: Space 上升实得 {:?}",
+            res.pos
+        );
+
+        // h: ShiftLeft held → (0.0, -8.0, 0.0) (16 m/s × 0.5 s 下降)。
+        let res = run_case(&[KeyCode::ShiftLeft], &[], Vec2::ZERO, None, true);
+        assert!(
+            (res.pos - Vec3::new(0.0, -8.0, 0.0)).length() < 1e-5,
+            "MS23 h: ShiftLeft 下降实得 {:?}",
+            res.pos
+        );
+
+        // i: Ctrl 飞行加速(32 m/s × 0.5 s = 16 m);单按 Ctrl 无位移。
+        let res = run_case(
+            &[KeyCode::KeyW, KeyCode::ControlLeft],
+            &[],
+            Vec2::ZERO,
+            None,
+            true,
+        );
+        assert!(
+            (res.pos - Vec3::new(16.0, 0.0, 0.0)).length() < 1e-5,
+            "MS23 i: W+ControlLeft 实得 {:?}",
+            res.pos
+        );
+        let res = run_case(
+            &[KeyCode::Space, KeyCode::ControlRight],
+            &[],
+            Vec2::ZERO,
+            None,
+            true,
+        );
+        assert!(
+            (res.pos - Vec3::new(0.0, 16.0, 0.0)).length() < 1e-5,
+            "MS23 i: Space+ControlRight 实得 {:?}",
+            res.pos
+        );
+        let res = run_case(&[KeyCode::ControlLeft], &[], Vec2::ZERO, None, true);
+        assert_eq!(res.pos, Vec3::ZERO, "MS23 i: 仅按 ControlLeft 不得产生位移");
+
+        // j: 未锁定时点左键重锁当帧置 regrabbed_this_frame=true 且不跳视角。
+        let res = run_case(
+            &[],
+            &[MouseButton::Left],
+            Vec2::new(100.0, 50.0),
+            None,
+            false,
+        );
+        assert!(res.cursor_grabbed, "MS23 j: 未锁定左键必须重锁");
+        assert!(
+            res.regrabbed_this_frame,
+            "MS23 j: 重锁当帧必须置 regrabbed_this_frame=true"
+        );
+        assert!(!res.cursor_visible, "MS23 j: 重锁后光标必须隐藏");
+        assert_eq!(
+            res.cursor_grab_mode,
+            CursorGrabMode::Locked,
+            "MS23 j: 重锁后 grab_mode 必须为 Locked"
+        );
+        assert_eq!(res.yaw, 0.0, "MS23 j: 重锁当帧 yaw 不得跳变");
+        assert_eq!(res.pitch, 0.0, "MS23 j: 重锁当帧 pitch 不得跳变");
+    }
+
+    /// C13:未锁定时点击左键重锁当帧不误挖,下一帧再点左键正常发出挖掘 `SetBlock`。
+    #[test]
+    fn c13_regrab_click_does_not_dig() {
+        let mut chunk = Chunk::air();
+        let target_block = BlockPos::new(2, -61, 0);
+        chunk.set(2, (target_block.y - WORLD_Y_MIN) as usize, 0, DIRT);
+        let mut mirror = ChunkMirror::new();
+        mirror.insert_chunk(ChunkPos::new(0, 0), chunk);
+        assert_eq!(mirror.block(target_block), Some(DIRT));
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        app.init_asset::<Mesh>();
+        app.init_asset::<StandardMaterial>();
+        app.init_asset::<Image>();
+        app.insert_resource(ViewCapRes {
+            view_distance: 8,
+            chunk_cap: ViewCapRes::default_cap(8),
+        });
+
+        let (terrain_material, outline_material, entity_render) = {
+            let mut mats = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+            let tm = mats.add(StandardMaterial::default());
+            let om = mats.add(StandardMaterial::default());
+            let er = EntityRenderRes::from_table(BodyShapeTable::new(), &mut mats);
+            (tm, om, er)
+        };
+
+        let (transport, sent) = RecordingTransport::new();
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        mouse.press(MouseButton::Left);
+
+        app.insert_resource(ButtonInput::<KeyCode>::default())
+            .insert_resource(mouse)
+            .insert_resource(AccumulatedMouseMotion::default())
+            .insert_resource(AccumulatedMouseScroll::default())
+            .insert_resource(WorldRenderRes {
+                mirror,
+                entities: BTreeMap::new(),
+                terrain_material,
+            })
+            .insert_resource(OutlineRes {
+                enabled: false,
+                entities: BTreeMap::new(),
+                material: outline_material,
+            })
+            .insert_resource(EntityMirrorRes::default())
+            .insert_resource(entity_render)
+            .insert_resource(PossessRes::default())
+            .insert_resource(ToolRes::default())
+            .insert_resource(TransportRes::new(transport))
+            .add_systems(Update, (fly_camera_system, interact_system).chain());
+
+        app.world_mut().spawn((
+            PrimaryWindow,
+            CursorOptions {
+                visible: true,
+                grab_mode: CursorGrabMode::None,
+                ..default()
+            },
+        ));
+        let cam = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(0.0, -60.5, 0.5),
+                FlyCamera {
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    cursor_grabbed: false,
+                    regrabbed_this_frame: false,
+                },
+            ))
+            .id();
+
+        // 第 1 帧:未锁定下左键仅重锁,不得发出 SetBlock。
+        app.update();
+        {
+            let fly = app.world().get::<FlyCamera>(cam).expect("FlyCamera");
+            assert!(fly.cursor_grabbed, "第 1 帧必须完成重锁");
+            assert!(
+                fly.regrabbed_this_frame,
+                "第 1 帧 regrabbed_this_frame 必须为 true"
+            );
+            assert_eq!(
+                app.world()
+                    .resource::<ToolRes>()
+                    .last_hit
+                    .map(|h| h.block_pos),
+                Some(target_block),
+                "相机必须对准目标地面方块"
+            );
+            let recorded = sent.lock().expect("sent lock");
+            let set_block_count = recorded
+                .iter()
+                .filter(|c| matches!(c, C2S::Command(SimCommand::SetBlock { .. })))
+                .count();
+            assert_eq!(
+                set_block_count, 0,
+                "第 1 帧重锁不得触发挖掘 SetBlock,实得: {recorded:?}"
+            );
+        }
+
+        // 第 2 帧:清 just_pressed 后再点一次左键 → 正常发出 1 条挖掘 SetBlock。
+        {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.clear();
+            mouse.release(MouseButton::Left);
+            mouse.clear();
+            mouse.press(MouseButton::Left);
+            assert!(mouse.just_pressed(MouseButton::Left));
+        }
+        app.update();
+        {
+            let fly = app.world().get::<FlyCamera>(cam).expect("FlyCamera");
+            assert!(
+                !fly.regrabbed_this_frame,
+                "第 2 帧 regrabbed_this_frame 必须复位为 false"
+            );
+            let recorded = sent.lock().expect("sent lock");
+            let set_blocks: Vec<&C2S> = recorded
+                .iter()
+                .filter(|c| matches!(c, C2S::Command(SimCommand::SetBlock { .. })))
+                .collect();
+            assert_eq!(
+                set_blocks.len(),
+                1,
+                "第 2 帧已锁定左键必须发出 1 条挖掘 SetBlock,实得: {recorded:?}"
+            );
+            assert_eq!(
+                set_blocks[0],
+                &C2S::Command(SimCommand::SetBlock {
+                    pos: target_block,
+                    block: BlockId(0),
+                })
+            );
+        }
+    }
+
+    /// C13:未附身时鼠标滚轮循环切换材料(MC 方向),未锁定时不动,已附身时保留第三人称调距。
+    #[test]
+    fn c13_wheel_cycles_material_when_not_possessed() {
+        // 纯函数手算锚点。
+        assert_eq!(cycle_material_index(Material::Dirt, -1.0), 1);
+        assert_eq!(cycle_material_index(Material::Bedrock, -1.0), 0);
+        assert_eq!(cycle_material_index(Material::Dirt, 1.0), 3);
+        assert_eq!(cycle_material_index(Material::Stone, 1.0), 0);
+        assert_eq!(cycle_material_index(Material::Dirt, 0.0), 0);
+        assert_eq!(cycle_material_index(Material::Stone, 0.0), 1);
+        assert_eq!(cycle_material_index(Material::Sand, 0.0), 2);
+        assert_eq!(cycle_material_index(Material::Bedrock, 0.0), 3);
+
+        // 无头 interact_system 集成锚点。
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        app.init_asset::<Mesh>();
+        app.init_asset::<StandardMaterial>();
+        app.init_asset::<Image>();
+        app.insert_resource(ViewCapRes {
+            view_distance: 8,
+            chunk_cap: ViewCapRes::default_cap(8),
+        });
+
+        let (terrain_material, outline_material, entity_render) = {
+            let mut mats = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+            let tm = mats.add(StandardMaterial::default());
+            let om = mats.add(StandardMaterial::default());
+            let er = EntityRenderRes::from_table(BodyShapeTable::new(), &mut mats);
+            (tm, om, er)
+        };
+        let (transport, _sent) = RecordingTransport::new();
+
+        app.insert_resource(ButtonInput::<KeyCode>::default())
+            .insert_resource(ButtonInput::<MouseButton>::default())
+            .insert_resource(AccumulatedMouseScroll::default())
+            .insert_resource(WorldRenderRes {
+                mirror: ChunkMirror::new(),
+                entities: BTreeMap::new(),
+                terrain_material,
+            })
+            .insert_resource(OutlineRes {
+                enabled: false,
+                entities: BTreeMap::new(),
+                material: outline_material,
+            })
+            .insert_resource(EntityMirrorRes::default())
+            .insert_resource(entity_render)
+            .insert_resource(PossessRes::default())
+            .insert_resource(ToolRes::default())
+            .insert_resource(TransportRes::new(transport))
+            .add_systems(Update, interact_system);
+
+        let cam = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(0.0, 0.0, 0.0),
+                FlyCamera {
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    cursor_grabbed: true,
+                    regrabbed_this_frame: false,
+                },
+            ))
+            .id();
+
+        assert_eq!(
+            app.world().resource::<ToolRes>().state.material,
+            Material::Dirt
+        );
+
+        // 未附身 + 锁定 + delta.y = -1.0 → Dirt -> Stone。
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseScroll>()
+            .delta = Vec2::new(0.0, -1.0);
+        app.update();
+        assert_eq!(
+            app.world().resource::<ToolRes>().state.material,
+            Material::Stone
+        );
+
+        // delta.y = +1.0 → Stone -> Dirt。
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseScroll>()
+            .delta = Vec2::new(0.0, 1.0);
+        app.update();
+        assert_eq!(
+            app.world().resource::<ToolRes>().state.material,
+            Material::Dirt
+        );
+
+        // 再 delta.y = +1.0 → Dirt -> Bedrock(绕回)。
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseScroll>()
+            .delta = Vec2::new(0.0, 1.0);
+        app.update();
+        assert_eq!(
+            app.world().resource::<ToolRes>().state.material,
+            Material::Bedrock
+        );
+
+        // 未锁定 + delta.y = -1.0 → 材质不变。
+        app.world_mut()
+            .get_mut::<FlyCamera>(cam)
+            .expect("FlyCamera")
+            .cursor_grabbed = false;
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseScroll>()
+            .delta = Vec2::new(0.0, -1.0);
+        app.update();
+        assert_eq!(
+            app.world().resource::<ToolRes>().state.material,
+            Material::Bedrock
+        );
+
+        // 已附身 + 锁定 + delta.y = -1.0 → 材质不变,第三人称距离 4.0 -> 5.0。
+        app.world_mut()
+            .get_mut::<FlyCamera>(cam)
+            .expect("FlyCamera")
+            .cursor_grabbed = true;
+        app.world_mut().resource_mut::<PossessRes>().possessed = Some(EntityId::from_parts(0, 1));
+        assert!((app.world().resource::<PossessRes>().state.camera_dist() - 4.0).abs() < 1e-6);
+        app.world_mut()
+            .resource_mut::<AccumulatedMouseScroll>()
+            .delta = Vec2::new(0.0, -1.0);
+        app.update();
+        assert_eq!(
+            app.world().resource::<ToolRes>().state.material,
+            Material::Bedrock
+        );
+        let dist = app.world().resource::<PossessRes>().state.camera_dist();
+        assert!(
+            (dist - 5.0).abs() < 1e-6,
+            "已附身滚轮 delta.y=-1.0 应将 camera_dist 从 4.0 调至 5.0,实得 {dist}"
         );
     }
 
@@ -3723,6 +4210,7 @@ half = [1.0, 1.0, 1.0]
                 yaw: 0.0,
                 pitch: 0.0,
                 cursor_grabbed: true,
+                regrabbed_this_frame: false,
             },
         ));
 

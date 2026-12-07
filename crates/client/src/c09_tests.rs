@@ -176,6 +176,7 @@ impl C09Harness {
                     yaw,
                     pitch,
                     cursor_grabbed: true,
+                    regrabbed_this_frame: false,
                 },
             ))
             .id();
