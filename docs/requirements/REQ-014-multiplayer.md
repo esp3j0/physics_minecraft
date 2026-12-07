@@ -1,11 +1,11 @@
 # REQ-014 多人联机:权威服务器 + LOD 分级状态流
 
-- 状态:**定稿**(2026-11-26 用户拍板;[#28](https://github.com/esp3j0/physics_minecraft/issues/28);
-  架构师合稿 gemini 独立分析;M01 已验收 `11229ab`;M02a-1 已验收 `4fe3a7b`;
-  M02a-2 已验收 `8e58db9`+`1722640`;M02b 已验收 `ecb9654`;M03 已验收 `f117835`;
-  M04a 已验收 `8b5c112`;M04b-1 已验收 `6db0333`;M04b-2 已验收 `d28654e`;
-  M05-1 已验收 `c04ecbb`;M05-2a 已验收 `ea548d3` + M05-2a-fix `b621095`;
-  M05-2b 实测校准完成 `5674589`;M05b 已验收 `d7ab9aa`)
+- 状态:**已完成**(2026-12-06 用户拍板按 v1 + M05b 口径收尾,可选 M06 留作后续候选;
+  [#28](https://github.com/esp3j0/physics_minecraft/issues/28);收尾记录与挂账见 §13。
+  里程碑全链已独立验收:M01 `11229ab`;M02a-1 `4fe3a7b`;M02a-2 `8e58db9`+`1722640`;
+  M02b `ecb9654`;M03 `f117835`;M04a `8b5c112`;M04b-1 `6db0333`;M04b-2 `d28654e`;
+  M05-1 `c04ecbb`;M05-2a `ea548d3` + M05-2a-fix `b621095`;M05-2b `5674589`;
+  M05b `d7ab9aa` / 归档 `c40a7be`)
 - 上游:REQ-013 §2/§3(多人预设计承诺:权威表、Transport trait、枚举只追加、
   Sequenced/InputAck/Correction 预留、ObserveCadence、兴趣裁剪、≤64KB/s 初始目标)
 - 独立分析:gemini + 架构师双独立稿合稿;逐条裁决与代码核实见 §12 索引
@@ -501,3 +501,38 @@ controller/gait.rs:53(仅脚本相位);client-core/possess/mod.rs:26(冲刺 5.6)
 voxel/chunk.rs:7–10(98,304 格);app/main.rs:31(单线程);
 config.rs:331/334/341(checkpoint/worker/policy 预算);Cargo.lock(bincode
 2.0.1、lz4_flex 0.11.6)。带宽/字节数均为估算,M05 实测校准。
+
+## 13 收尾记录与后续候选(2026-12-06)
+
+2026-12-06 用户确认按当前 **v1 + M05b** 交付口径收尾并关闭 [#28](https://github.com/esp3j0/physics_minecraft/issues/28)。
+
+### 13.1 验收标准终态对照(ACM1–ACM10)
+
+| 判据 | 终态 | 验证锚 / 最终实测 |
+|---|---|---|
+| ACM1 双客户端编辑互见 ≤2 tick + RTT | ✅ 达标 | M03 `f117835` e2e T1 |
+| ACM2 附身互斥 / 断线强解 / 带负荷断线不 panic | ✅ 达标 | M03 `f117835` F4 队列重试 T3/T4/T5 |
+| ACM3 重连与丢包自愈、无幽灵无闪没 | ✅ 达标 | M04b-1/2 + M05-2b 本机 780M 实机断连重连(`S2C_15=17, S2C_16=169`) |
+| ACM4 迟到加入者看到活跃块编辑 | ✅ 达标 | M01 `11229ab` F3 热块优先读 + M03 T2 |
+| ACM5 稳态带宽 ≤32 KB/s/客户端 @32 狗(实测+40B/帧估) | ✅ 达标 | M05-2b 实测胶囊 L0 `20.39 KB/s`、四足 L0 折算 `29.03 KB/s`(64 狗 `21.29/29.93 KB/s`) |
+| ACM6 服务器 tick 分段定标 & F10 读块治理 | ✅ 达标 | 0/4/8 狗 ΣP95 `0.70/4.20/6.12ms`;32 狗 N=1..16 `Sim` `9.42–9.66ms`;64 狗 `policy_timeouts=0`;M05b F10 使 `Cluster32 N=16` `O_P99` `13.30→2.08ms`、`Spread N=10/16` `13.33→7.12ms / 26.09→11.30ms` |
+| ACM7 L0 60Hz 平滑、L1/L2 插值与 150ms 换档混合 | ✅ 达标 | M02b + M04b-2 + M05-2b 本机 780M 实机截图亲视 + 原装交互线上实证 D16/D22/D26 |
+| ACM8 未协商旧连接稳态帧序列逐位不变 | ✅ 达标 | M04a/M04b/M05b T4 golden + e2e 回归(`S2C=1` 未压缩与旧流均受门控保护) |
+| ACM9 100ms RTT + ±15ms 抖动 + 1% 丢包收敛与欠载红线 | ✅ 达标 | M05-2b 3-seed 中位 L1 `2.63%/0.60%`、L2 `0.28%/0%`;M05b 原装 `load_matrix` `spawned=1`, L1 `2.71%/0.27%`, L2 `0.45%/0.06%` |
+| ACM10 LAN/低 RTT 首连突发 L0 最大帧间隙 ≤50ms | ✅ 达标 | M05-2b `RTT=0` `32.1–38.7ms`、`RTT=30±15` `46.4–47.8ms`;M05b `S2C=18` 压降 289 块突发 `28.41MB→122.5KB`(-99.57%,232×),N=1..16 `gap 34.4–37.3ms`,原装交互 `S2C_18=169→182 / S2C_1=0` |
+
+### 13.2 最终门禁口径(如实记录)
+
+- **本机全量门禁(Windows,2026-12-04,`d7ab9aa`)**:
+  - `cargo test --workspace -j 10`:复跑 **104 目标 `1,952 passed / 0 failed / 117 ignored`**(首跑 D 盘临近满+高并发下既有 `app::driver::tests::compound_shapes_precede_states_and_resent_on_full` 偶发超时 1 次,单跑 10/10 绿);
+  - `cargo clippy --workspace --all-targets -j 10 -- -D warnings`:零警告;
+  - `cargo fmt --check`:通过;
+  - 全 REQ 零新增未授权第三方依赖(`Cargo.lock` 仅复用既有 `lz4_flex 0.11.6`)。
+- **GitHub Actions Ubuntu CI 现状**:`ci` 工作流自 REQ-013 引入 Bevy 0.20 起在 Ubuntu 均报 `winit: The platform you're compiling for is not supported by winit`(如 run `47382620409`/`47362909860`,跨 REQ 既有基线问题,非 REQ-014 引入,留待单独治理)。
+
+### 13.3 后续候选与历史挂账(候选不等于承诺)
+
+1. **M06(可选)WAN 客户端预测+校正**:仅限单连杆身体/根位移近似(13 连杆 RL 主体永久走 L0 权威专流),待公网高 RTT 需求明确时另立 REQ/issue。
+2. **QUIC 传输升级位**:当前 TCP 内核重传 HOL 约 ~220ms(§11 风险②),四级队列与 `Transport` trait 边界已预留映射。
+3. **经 M05-2b 实测暂不立项的扩展项**:`PolicyWorker` 扩池(64 狗单线程零超时,瓶颈在物理 Sim ~52–56 狗)、F9 `phase` 持久化(保存档 v16 零破坏)、F12 `redb` 并发读池(稳态 `O_P95 ≤ 0.10ms`)。
+4. **已知非阻断观察项与测试缺口**:A9 迁移窗口断线用例、B8 多轴非零旋转链用例、M04b-1 `pending_removed[0]` 死数据清理、既有 Ubuntu CI `winit` 编译配置与 `compound_shapes` 并发偶发超时。
