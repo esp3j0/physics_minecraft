@@ -1,6 +1,6 @@
 # REQ-013: 正式客户端——单机本地优先,多人协议/性能预设计
 
-- 状态:开发中(2026-11-20 定稿;C01a、C01b-1、C01b-2、C01b-3、C02-1、C02-2、C03-1、C03-2、C04、C05、C06、C07、C08、C09、C10、C11、C12 验收通过,见 §9 进度)
+- 状态:开发中(2026-11-20 定稿;C01a、C01b-1、C01b-2、C01b-3、C02-1、C02-2、C03-1、C03-2、C04、C05、C06、C07、C08、C09、C10、C11、C12、C13 验收通过,见 §9 进度)
 - 提出日期:2026-11-19
 - 关联讨论:[#9 未来客户端架构](https://github.com/esp3j0/physics_minecraft/issues/9)(结论收敛于本 REQ)
 - 关联 demo:`demos/client/`(开工后填)
@@ -677,6 +677,7 @@ V01(#26,viewer 上的准星拾取附身)独立先行,成果并入 C02 搬运。
   pre-C11)storm 139.6–140.3 同带,视觉与 settle 改动无性能回归。settle
   自适应:144fps 仅 2 ticks(32fps ≈736)。quad 相对位移盒高 fps 通过。
   截图亲视 7 张符合 expect。§11 补记归档。见 #27。
+- C13 ✅ 验收通过(2026-12-06):提交 `641e76e`(白名单内 2 文件 `crates/client/src/main.rs` +549/−61 与 `c09_tests.rs` +1,`Cargo.lock`/`client-core`/`viewer` 零改动)。正式客户端键位对齐 Minecraft Java 习惯:飞行模式 `Space` 上升、`Shift` 下降、`Ctrl` 2× 加速(`FLY_SPRINT_MULTIPLIER=2.0`,32 m/s);附身冲刺改由 `Ctrl` 映射至 `possess::Keys.shift`(5.6 m/s,`Shift` 不再冲刺);`Esc` 改为仅解锁光标并同步 `CursorOptions`(不再误按退出,保留 `M` 切换锁定);未锁定时左键点击窗口重锁并置 `regrabbed_this_frame=true`,当帧抑制视角跳变与挖掘/放置/滚轮(次帧复位);未附身且锁定时滚轮经 `cycle_material_index` 循环切换 1–4 材质(已附身维持第三人称调距)。扩充 `ms20`/`ms23` 并新增 `c13_regrab_click_does_not_dig` 与 `c13_wheel_cycles_material_when_not_possessed`。门禁(架构师复跑):`fmt` 0、`clippy --workspace --all-targets -- -D warnings` 零告警、`client 35/0`(含 `c09_it1–it5`)、`client-core 299/0`、`viewer 28/0`。变异自证 9/9 全杀:实施方 V1–V4 + 架构师独立 MA(`FLY_SPRINT_MULTIPLIER` 2→1)/MB(重锁去视角门控)/MC(滚轮方向翻转)/MD(`Shift` 下降符号翻转)/ME(缺帧首 `regrabbed_this_frame` 复位),还原后工作树干净。验收见 #27。
 
 ## 10. 决策记录与开放问题
 
