@@ -21,6 +21,7 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "zstd_rust",
     "multi_threaded",
     "png",
+    "x11",
 ] }
 client-core = { path = "../client-core" }
 app = { path = "../app" }
